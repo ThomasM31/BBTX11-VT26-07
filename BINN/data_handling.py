@@ -1039,7 +1039,7 @@ def hyperparameter_tuning_optuna_mean_curve(adata,
             "tune_total_epochs": epochs,
             "cv_auc": best.value}
 
-def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str, time:str) -> None:
+def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str, time:str, normalize:str = 'true') -> None:
     """
     Confusion matrix plotting function for BINN 
     """
@@ -1048,8 +1048,7 @@ def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str,
     df_res['y_pred'] = (df_res['y_prob'] > 0.5).astype(int)
     y_pred = df_res["y_pred"]
 
-    # Confusion matrix 
-    cm = confusion_matrix(y_test, y_pred, normalize='true')
+    cm = confusion_matrix(y_test, y_pred, normalize=normalize)
     cmap = plt.get_cmap('Blues')
     cmd = ConfusionMatrixDisplay(cm, display_labels=["Healthy", "AD"])
     cmd.plot(cmap=cmap)
