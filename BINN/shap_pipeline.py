@@ -7,30 +7,22 @@ import pandas as pd
 import anndata as ad
 import pickle
 from pathlib import Path
-import importlib.util
 import argparse
 from datetime import datetime as dt
 
-# import module for consistent paths
-path = Path(__file__).resolve().parent.parent / "pipeline_paths.py"
-spec = importlib.util.spec_from_file_location("ppaths", path)
-ppaths = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ppaths)
+from bbtx import Project
 
-path = Path(__file__).resolve().parent.parent / "pipeline_paths_generalize.py"
-spec = importlib.util.spec_from_file_location("gpaths", path)
-gpaths = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(gpaths)
+# PATHS (data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable)
+RUN_PARAMS = 'mg_200_mc_200_mhvg1000'
+RUN_ID = None  # None = latest finished run; or e.g. '261202_153000_isabell'
+# train / test data
+tt_run = Project.at().find_run('full_pipeline', RUN_PARAMS, RUN_ID)
+tt_data_path = tt_run.processed
+mask_path = tt_run.masks
 
-# PATHS
-# paths for train / test data
-ttpaths = ppaths.PipelinePaths(True, 'mg_200_mc_200_mhvg1000')
-tt_data_path = ttpaths.compl_full_pipe_path
-mask_path = ttpaths.mask_full_pipe_path
-
-# paths for generalizability data
-gen_paths = gpaths.PipelinePaths(True, 'mg_200_mc_200_mhvg1000')
-gen_data_path = ttpaths.compl_full_pipe_path
+# generalizability data (latest finished run)
+gen_run = Project.at(dataset='gse157827').find_run('full_pipeline', RUN_PARAMS)
+gen_data_path = gen_run.processed
 
 # GLOBALS
 MASK_PATHS = [mask_path / f"oligo_exc3_exc2_vasc_immune_astro_inhi_opcs_exc1_layer_{i}_mask.csv" 
@@ -48,6 +40,8 @@ def pipeline(date: str,
     """
     Performs the full shap_pipeline(), including 
     """
+    args = dict(locals())  # this function's arguments
+    tt_run.log_step('shap', script=__file__, **args)
     print("Starting pipeline...")
     print("Fetching device...")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -55,10 +49,10 @@ def pipeline(date: str,
     print("Reading masks & model files...")
     masks = dh.read_masks(m_paths)
     
-    model_file        = ttpaths.binn_model_path / f"binn_model_{date}.pth"
-    train_tensor_file = ttpaths.binn_model_path / f"X_train_tensor_{date}.pt"
-    test_tensor_file  = ttpaths.binn_model_path / f"X_test_tensor_{date}.pt"
-    gen_tensor_file   = ttpaths.binn_model_path / f"X_gen_tensor_{date}.pt"
+    model_file        = tt_run.binn_models / f"binn_model_{date}.pth"
+    train_tensor_file = tt_run.binn_models / f"X_train_tensor_{date}.pt"
+    test_tensor_file  = tt_run.binn_models / f"X_test_tensor_{date}.pt"
+    gen_tensor_file   = tt_run.binn_models / f"X_gen_tensor_{date}.pt"
 
     print("Loading tensors...")
     X_train_tensor = torch.load(train_tensor_file).to(device)
@@ -79,18 +73,18 @@ def pipeline(date: str,
 
     print("Runnning shap for ROSMAP data set & generalizability data set")
     gene_names = masks['df0'].index.tolist()
-    shap_explanation = shap_explainer.perform_shap(model, X_train_tensor, X_test_tensor, gene_names, ttpaths.figures_path_shap, 'ROSMAP', date)
+    shap_explanation = shap_explainer.perform_shap(model, X_train_tensor, X_test_tensor, gene_names, tt_run.shap_results, 'ROSMAP', date)
 
-    shap_explanation = shap_explainer.perform_shap(model, X_train_tensor, X_gen_tensor, gene_names, ttpaths.figures_path_shap, 'gen', date)
+    shap_explanation = shap_explainer.perform_shap(model, X_train_tensor, X_gen_tensor, gene_names, tt_run.shap_results, 'gen', date)
 
     # Save the shap explanation object
-    shap_filename = ttpaths.binn_model_path / f"shap_explanation_{date}.pkl"
+    shap_filename = tt_run.shap_results / f"shap_explanation_{date}.pkl"
     with open(shap_filename, 'wb') as f:
         pickle.dump(shap_explanation, f)
     
     print("Creating layered SHAP...")
     shap_df = shap_explainer.layerwise_shap(model, X_train_tensor, X_test_tensor, masks, device)
-    shap_filename = ttpaths.binn_model_path / f"shap_explanation_layered_{date}.pkl"
+    shap_filename = tt_run.shap_results / f"shap_explanation_layered_{date}.pkl"
     with open(shap_filename, 'wb') as f:
         pickle.dump(shap_df, f)
 

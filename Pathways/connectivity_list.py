@@ -2,6 +2,7 @@ import pandas as pd
 from pathlib import Path
 import os
 import argparse
+from bbtx import Project
 
 def get_gene_pathway_conns(project_path: str) -> pd.DataFrame:
     # Read GMT-files
@@ -71,7 +72,7 @@ def save(project_path: str,
         print(f'File not saved as script was used with --no-save or save_data=False.')
 
 def run(save_data: bool = True) -> None:
-    project_path = Path('/data/shared/alzgene26/PathwayData/')
+    project_path = Project.at().reactome
 
     # extracts gene to pathway connections
     df_gene_pathway = get_gene_pathway_conns(project_path)

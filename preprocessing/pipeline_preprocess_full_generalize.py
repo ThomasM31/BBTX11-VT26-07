@@ -2,20 +2,8 @@ import preprocess as pre
 import argparse
 import os
 from pathlib import Path
-import importlib.util
 import anndata as ad
-
-# import module for consistent paths
-path = Path(__file__).resolve().parent.parent / "pipeline_paths.py"
-spec = importlib.util.spec_from_file_location("ppaths", path)
-ppaths = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ppaths)
-
-# import module for consistent paths
-path = Path(__file__).resolve().parent.parent / "pipeline_paths_generalize.py"
-spec = importlib.util.spec_from_file_location("gpaths", path)
-gpaths = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(gpaths)
+from bbtx import Project
 
 '''
 THE ACTUAL PREPROCESSING PIPELINE. USES DATA CREATED BY THE FIRST TWO PREP PIPELINES.
@@ -28,21 +16,24 @@ def pipeline(
         min_cells:int,
         nr_common_hvgs:int,
         common_hvg_inc_value:int,
-        shared_dir_mode: bool
+        location: str | None
         ) -> None:
+    settings = dict(locals())  # this function's arguments, recorded in run.json
     
     run_vars = f'mg_{min_genes}_mc_{min_cells}_mhvg{nr_common_hvgs}' 
     
-    # path for train/test data
-    ttp = ppaths.PipelinePaths(shared_dir_mode, full_pipeline_run_vars=run_vars)
-    # path for generalizability data
-    gp = gpaths.PipelinePaths(shared_dir_mode, full_pipeline_run_vars=run_vars)
+    # train/test data (ROSMAP): the latest finished run with these settings
+    train_run = Project.at(location).find_run("full_pipeline", run_vars)
+    # generalisability data: a new run, recording which ROSMAP run its genes came from
+    gen_project = Project.at(location, dataset="gse157827")
+    gen_run = gen_project.new_run("full_pipeline", run_vars, settings={
+        **settings, "train_run": str(train_run.dir)})
         
     #-------START PROCESSING-------
 
     included_labels = ['all']
     
-    adata = ad.read_h5ad(gp.conv_data_path / 'GSE157827_merged.h5ad')
+    adata = ad.read_h5ad(gen_project.raw / 'GSE157827_merged.h5ad')
     
     # rename to be same as training data set
     adata.obs = adata.obs.rename(columns={'group': 'subject'})
@@ -60,7 +51,7 @@ def pipeline(
     pre.filter_cells_by_mitochondrial_content(datasets)
 
     # remove genes not in the final mask (same genes for all cell types, just pick one)
-    astro = ad.read_h5ad(ttp.compl_full_pipe_path / 'astro.h5ad')
+    astro = ad.read_h5ad(train_run.processed / 'astro.h5ad')
 
     astro_genes = astro.var_names.tolist()
 
@@ -91,8 +82,9 @@ def pipeline(
 
     print(adata)
 
-    pre.save_files(datasets, gp.compl_full_pipe_path, 'completed')
+    pre.save_files(datasets, gen_run.processed, 'completed')
 
+    gen_run.finish()  # marks the run complete, so later steps pick it up
     print('Pipeline completed')
 
 if __name__ == "__main__":
@@ -142,10 +134,10 @@ if __name__ == "__main__":
 
     # Optional argument
     parser.add_argument(
-        "--shared_dir_mode", 
-        type=bool,
-        default=True,
-        help="Directory to work in: shared = True, user = False. Default is True."
+        "--location",
+        default=None,
+        help="Data location: a name from bbtx/locations.py (e.g. workstation, workstation_user) "
+             "or a directory. Default: the BBTX_LOCATION / BBTX_DATA_ROOT environment variable."
     )
 
     args = parser.parse_args()
@@ -155,7 +147,7 @@ if __name__ == "__main__":
     min_genes = args.cell_with_min_genes
     nr_common_hvgs = args.nr_common_hvgs
     common_hvg_inc_value = args.common_hvg_inc_value
-    shared_dir_mode = args.shared_dir_mode
+    location = args.location
 
     pipeline(
         n_top_genes=n_top, 
@@ -163,5 +155,5 @@ if __name__ == "__main__":
         min_cells=min_cells, 
         nr_common_hvgs=nr_common_hvgs, 
         common_hvg_inc_value=common_hvg_inc_value,
-        shared_dir_mode = shared_dir_mode
+        location = location
         )

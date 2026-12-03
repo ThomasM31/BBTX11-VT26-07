@@ -2,13 +2,7 @@ import preprocess as pre
 import argparse
 import os
 from pathlib import Path
-import importlib.util
-
-# import module for consistent paths
-path = Path(__file__).resolve().parent.parent / "pipeline_paths.py"
-spec = importlib.util.spec_from_file_location("ppaths", path)
-ppaths = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ppaths)
+from bbtx import Project
 
 '''
 THE ACTUAL PREPROCESSING PIPELINE. USES DATA CREATED BY THE FIRST TWO PREP PIPELINES.
@@ -22,11 +16,13 @@ def pipeline(
         min_cells:int,
         nr_common_hvgs:int,
         common_hvg_inc_value:int,
-        shared_dir_mode: bool
+        location: str | None
         ) -> None:
+    settings = dict(locals())  # this function's arguments, recorded in run.json
     
     run_vars = f'mg_{min_genes}_mc_{min_cells}_mhvg{nr_common_hvgs}' 
-    pp = ppaths.PipelinePaths(shared_dir_mode, hvg_non_pseudo_run_vars=run_vars)
+    project = Project.at(location)
+    run = project.new_run("hvg_non_pseudo", run_vars, settings=settings)
         
     #-------START PROCESSING-------
     
@@ -37,7 +33,7 @@ def pipeline(
     datasets = pre.get_datasets(included_labels)
 
     # read h5ad files, add to datasets dict
-    pre.read_files(datasets, pp.conv_data_path)
+    pre.read_files(datasets, project.raw)
 
     # get the order of the original genes (for verification after processing)
     genes_ordered = datasets[included_labels[0]].var_names.tolist()
@@ -58,12 +54,12 @@ def pipeline(
     
     # get genes with expression over threshold from file
     genes_to_keep.append(pre.get_expressed_genes(
-        datasets, pp.genes_keep_path, min_cells)
+        datasets, project.filter_genes, min_cells)
         )
 
     # get genes that exist in reactome from file
     save_file = Path('reactome_genes.txt')
-    genes_to_keep.append(pre.get_reactome_genes(datasets, pp.pathway_data_path, save_file))
+    genes_to_keep.append(pre.get_reactome_genes(datasets, project.reactome, save_file))
 
     # filter genes
     pre.filter_genes(datasets, genes_to_keep)
@@ -77,7 +73,7 @@ def pipeline(
     # filter by common hvgs
     pre.filter_common_hvgs(
         datasets, 
-        pp.hvg_common_path / hvg_common_filename, 
+        project.hvg_common / hvg_common_filename, 
         nr_common_hvgs)
 
     # validates that genes are in original order
@@ -92,14 +88,15 @@ def pipeline(
     # add disease status
     pre.add_metadata(
         datasets, 
-        pp.metadata_path / 'individual_metadata_deidentified.tsv')
+        project.metadata / 'individual_metadata_deidentified.tsv')
     
     print(f'finished:')
     for label, adata in datasets.items():
         print(adata)
 
-    pre.save_files(datasets, pp.compl_hvg_non_pseudo, 'completed')
+    pre.save_files(datasets, run.processed, 'completed')
     
+    run.finish()  # marks the run complete, so later steps pick it up
     print('Pipeline completed')
 
 if __name__ == "__main__":
@@ -157,10 +154,10 @@ if __name__ == "__main__":
 
     # Optional argument
     parser.add_argument(
-        "--shared_dir_mode", 
-        type=bool,
-        default=True,
-        help="Directory to work in: shared = True, user = False. Default is True."
+        "--location",
+        default=None,
+        help="Data location: a name from bbtx/locations.py (e.g. workstation, workstation_user) "
+             "or a directory. Default: the BBTX_LOCATION / BBTX_DATA_ROOT environment variable."
     )
 
     args = parser.parse_args()
@@ -171,7 +168,7 @@ if __name__ == "__main__":
     min_genes = args.cell_with_min_genes
     nr_common_hvgs = args.nr_common_hvgs
     common_hvg_inc_value = args.common_hvg_inc_value
-    shared_dir_mode = args.shared_dir_mode
+    location = args.location
 
     pipeline(
         to_include, 
@@ -180,5 +177,5 @@ if __name__ == "__main__":
         min_cells=min_cells, 
         nr_common_hvgs=nr_common_hvgs, 
         common_hvg_inc_value=common_hvg_inc_value,
-        shared_dir_mode = shared_dir_mode
+        location = location
         )

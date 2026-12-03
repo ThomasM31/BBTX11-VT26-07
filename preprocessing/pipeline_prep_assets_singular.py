@@ -4,13 +4,7 @@ import os
 from pathlib import Path
 import pandas as pd
 from sklearn.model_selection import train_test_split
-import importlib.util
-
-# import module for consistent paths
-path = Path(__file__).resolve().parent.parent / "pipeline_paths.py"
-spec = importlib.util.spec_from_file_location("ppaths", path)
-ppaths = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ppaths)
+from bbtx import Project
 
 '''
 FIRST PIPELINE TO PREPARE DATA FOR PREPROCESSING.
@@ -20,10 +14,10 @@ DOES TASKS THAT CAN BE DONE FOR EACH DATASET SEPARATELY (RUN 1 AT A TIME).
 def pipeline(
         to_include: int,
         train_size: float,
-        shared_dir_mode: bool
+        location: str | None
         ) -> None:
     
-    pp = ppaths.PipelinePaths(shared_dir_mode)
+    project = Project.at(location)
     
     #-------START PROCESSING-------
 
@@ -34,22 +28,22 @@ def pipeline(
     datasets = pre.get_datasets(included_labels)
 
     # read h5ad files, add to datasets dict
-    pre.read_files(datasets, pp.conv_data_path)
+    pre.read_files(datasets, project.raw)
 
     #-------FILTERING PREP FOR PER GENE FILTERING-------
     for label, adata in datasets.items():
         # writes gene expression count per dataset to .csv
-        #pre.write_gene_expr_count({label:adata}, pp.gene_expr_count_path)     
+        #pre.write_gene_expr_count({label:adata}, project.expr_counts)     
         pass
 
     # save genes that exist in reactome to file
     source_file = 'ReactomePathways.gmt'
     save_file = 'reactome_genes.txt'
-    pre.save_reactome_genes(pp.pathway_data_path, source_file, save_file)
+    pre.save_reactome_genes(project.reactome, source_file, save_file)
     
     # do train-test split (for HVG selection)
     print('Selecting training subjects.')
-    path = pp.metadata_path / 'individual_metadata_deidentified.tsv'
+    path = project.metadata / 'individual_metadata_deidentified.tsv'
     metadata = pd.read_csv(path, sep='\t')
     md_sel = metadata[['subject', 'msex', 'age_death', 'Pathologic_diagnosis_of_AD']]
     
@@ -62,7 +56,7 @@ def pipeline(
     )
 
     # keep track of which subjects are to be used as train subjects
-    train_subjects_save_path = pp.metadata_path / 'train_subjects.tsv'
+    train_subjects_save_path = project.metadata / 'train_subjects.tsv'
     print(f'Writing train subjects to {train_subjects_save_path}')
     train_df.to_csv(train_subjects_save_path)
     
@@ -73,7 +67,7 @@ def pipeline(
     print('Ordering genes by variability')
     for label, adata in datasets.items():
         train_adata = adata[adata.obs['subject'].isin(train_df['subject'])].copy()
-        pre.extract_hvgs_per_cell_type({label:train_adata}, pp.hvg_lists_path)
+        pre.extract_hvgs_per_cell_type({label:train_adata}, project.hvg_lists)
     
     print('Pipeline completed')
 
@@ -109,20 +103,20 @@ if __name__ == "__main__":
 
     # Optional argument
     parser.add_argument(
-        "--shared_dir_mode", 
-        type=bool,
-        default=True,
-        help="Directory to work in: shared = True, user = False. Default is True."
+        "--location",
+        default=None,
+        help="Data location: a name from bbtx/locations.py (e.g. workstation, workstation_user) "
+             "or a directory. Default: the BBTX_LOCATION / BBTX_DATA_ROOT environment variable."
     )
 
     args = parser.parse_args()
 
     to_include = args.to_include
     train_size = args.train_size
-    shared_dir_mode = args.shared_dir_mode
+    location = args.location
 
     pipeline(
         to_include, 
         train_size=train_size,
-        shared_dir_mode = shared_dir_mode
+        location = location
         )

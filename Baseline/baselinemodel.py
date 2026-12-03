@@ -24,13 +24,15 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import BINN.custom_train_test_split as ctts
 import BINN.data_handling as dh
 
-import pipeline_paths as ppaths
+from bbtx import Project
 
-pp = ppaths.PipelinePaths(True, 'mg_200_mc_200_mhvg1000')
-result_save_path = pp.svm_results_path
-fig_save_path = pp.svm_results_path
-data_path = pp.compl_full_pipe_path
-mask_path = pp.mask_full_pipe_path
+# data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable
+RUN_ID = None  # None = latest finished run; or e.g. '261202_153000_isabell'
+run = Project.at().find_run('full_pipeline', 'mg_200_mc_200_mhvg1000', RUN_ID)
+result_save_path = run.svm_results
+fig_save_path = run.svm_results
+data_path = run.processed
+mask_path = run.masks
 MASK_PATHS = [mask_path / f"oligo_exc3_exc2_vasc_immune_astro_inhi_opcs_exc1_layer_{i}_mask.csv" 
             for i in range(5)]
 
@@ -162,15 +164,14 @@ def baseline_model(train_adata : ad.AnnData, test_adata: ad.AnnData):
 # GLOBALS
 LABELS = ['astro', 'exc1', 'exc2', 'exc3', 'immune', 'inhi', 'oligo', 'opcs', 'vasc']
 ALL_CELLTYPES = [0,1,2,3,4,5,6,7,8]
-base_path = "/data/shared/alzgene26/data"
-data_path = base_path + "/processed_data/completed/full_pipeline/mg_200_mc_200_mhvg1000/"
-MASK_PATHS = [f"/data/shared/alzgene26/PathwayData/MaskMatrixLayers/full_pipeline/mg_200_mc_200_mhvg1000/oligo_exc3_exc2_vasc_immune_astro_inhi_opcs_exc1_layer_{i}_mask.csv" 
+MASK_PATHS = [mask_path / f"oligo_exc3_exc2_vasc_immune_astro_inhi_opcs_exc1_layer_{i}_mask.csv"
               for i in range(5)]
 TRAIN_SIZE = 0.8
 SAVE_DIR = "figures/ml_model_evaluations"
 
 
 # Pipeline -------------------------------------------------------------------
+run.log_step("svm", script=__file__)
 print("Reading processed adata...")
 datasets = ctts.read_files(to_include=ALL_CELLTYPES, filepath=data_path)
 #datasets = ctts.read_files(to_include=[8], filepath=data_path)

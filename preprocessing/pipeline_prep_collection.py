@@ -2,13 +2,7 @@ import preprocess as pre
 import argparse
 import os
 from pathlib import Path
-import importlib.util
-
-# import module for consistent paths
-path = Path(__file__).resolve().parent.parent / "pipeline_paths.py"
-spec = importlib.util.spec_from_file_location("ppaths", path)
-ppaths = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ppaths)
+from bbtx import Project
 
 '''
 SECOND PIPELINE TO PREPARE DATA FOR PREPROCESSING.
@@ -18,10 +12,10 @@ DOES TASKS THAT MUST BE DONE FOR SEVERAL DATASETS AT ONCE.
 def pipeline(
         to_include: list, 
         min_cells:int,
-        shared_dir_mode: bool
+        location: str | None
         ) -> None:
     
-    pp = ppaths.PipelinePaths(shared_dir_mode)
+    project = Project.at(location)
         
     #-------START PROCESSING-------
     
@@ -35,10 +29,10 @@ def pipeline(
 
     # sum gene expression counts for all datasets, 
     # list all genes that are expressed in more than min_cells in .csv
-    f = pp.genes_keep_path / f'genes_to_keep_{min_cells}.csv'
+    f = project.filter_genes / f'genes_to_keep_{min_cells}.csv'
     pre.sum_gene_expr_counts(
         included_labels, 
-        pp.gene_expr_count_path, 
+        project.expr_counts, 
         f, 
         min_cells)    
 
@@ -48,19 +42,19 @@ def pipeline(
     genes_to_keep = []
     # get genes with expression over threshold from file
     genes_to_keep.extend(
-        pre.get_expressed_genes(datasets, pp.genes_keep_path, min_cells)
+        pre.get_expressed_genes(datasets, project.filter_genes, min_cells)
         )
 
     # get genes that exist in reactome from file
     save_file = Path('reactome_genes.txt')
-    genes_to_keep.extend(pre.get_reactome_genes(datasets, pp.pathway_data_path, save_file))
+    genes_to_keep.extend(pre.get_reactome_genes(datasets, project.reactome, save_file))
     genes_to_keep = set(genes_to_keep)
     
     # Find n_top common hvgs from txt files, save to file
     pre.find_common_hvgs(
         datasets, 
-        pp.hvg_lists_path, 
-        pp.hvg_common_path
+        project.hvg_lists, 
+        project.hvg_common
         )
 
     print('Pipeline completed')
@@ -120,20 +114,20 @@ if __name__ == "__main__":
 
     # Optional argument
     parser.add_argument(
-        "--shared_dir_mode", 
-        type=bool,
-        default=True,
-        help="Directory to work in: shared = True, user = False. Default is True."
+        "--location",
+        default=None,
+        help="Data location: a name from bbtx/locations.py (e.g. workstation, workstation_user) "
+             "or a directory. Default: the BBTX_LOCATION / BBTX_DATA_ROOT environment variable."
     )
 
     args = parser.parse_args()
 
     to_include = args.to_include
     min_cells = args.gene_in_min_cells
-    shared_dir_mode = args.shared_dir_mode
+    location = args.location
 
     pipeline(
         to_include, 
         min_cells=min_cells,
-        shared_dir_mode = shared_dir_mode
+        location = location
         )

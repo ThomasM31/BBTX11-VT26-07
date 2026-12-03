@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bbtx"
+version = "0.1.0"
+description = "Shared helpers (data paths) for the BBTX11-VT26-07 project"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+packages = ["bbtx"]

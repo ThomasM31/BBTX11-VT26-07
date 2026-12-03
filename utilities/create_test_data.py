@@ -3,6 +3,10 @@ import pandas as pd
 from scipy.sparse import csr_matrix
 import anndata as ad
 from pathlib import Path
+from bbtx import Project
+
+# writes into the "simulated" location (see bbtx/locations.py), in the bbtx layout
+project = Project.at("simulated")
 
 def fake_gene():
     gene = []
@@ -12,14 +16,14 @@ def fake_gene():
     return "".join(gene)
 
 # list of genes
-gene_names = pd.read_csv("./gene_names.csv")
+gene_names = pd.read_csv(Path(__file__).parent / "gene_names.csv")
 fake_df = pd.DataFrame({'gene_ids': [fake_gene() for _ in range(100)]})
 gene_names = pd.concat([gene_names, fake_df], ignore_index=True)
 
 genes = gene_names.iloc[:, 0].tolist()
 
 # list of subjects
-metadata = pd.read_csv("../simulated/data/supplementary_data/individual_metadata_deidentified.tsv", sep="\t")
+metadata = pd.read_csv(project.metadata / "individual_metadata_deidentified.tsv", sep="\t")
 subject_ids = metadata.iloc[:, 0].dropna().unique().tolist()
 
 n_cells = 10000
@@ -98,7 +102,8 @@ adata2 = ad.AnnData(X=X2, obs=obs2, var=var)
 
 print(adata1)
 
-p = Path("../simulated/data/raw_data/")
+p = project.raw
+p.mkdir(parents=True, exist_ok=True)
 adata1.write_h5ad(p / "test1.h5ad")
 adata2.write_h5ad(p / "test2.h5ad")
 
