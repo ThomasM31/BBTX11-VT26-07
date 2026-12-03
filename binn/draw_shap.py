@@ -1,10 +1,12 @@
 import pandas as pd
 import shap
+from bbtx import Project
 
 def draw_shap():
 
-    shap_df = pd.read_csv(figpath / f'/data/shared/alzgene26/data/figures/shap/real_shap_values_260508_0940.csv')
-    raw_expr_df = pd.read_csv(figpath / f'/data/shared/alzgene26/data/figures/shap/real_expression_values_260508_0940.csv')
+    shap_dir = Project.at().legacy / 'figures' / 'shap'
+    shap_df = pd.read_csv(shap_dir / 'real_shap_values_260508_0940.csv')
+    raw_expr_df = pd.read_csv(shap_dir / 'real_expression_values_260508_0940.csv')
 
     alphabetical_genes = sorted(shap_df.columns.tolist())
 

@@ -16,11 +16,6 @@ from anndata.experimental import AnnCollection
 ad.settings.allow_write_nullable_strings = True
 
 def read_files(to_include: list[int], filepath: str) -> dict:
-    ### To read from current user's folders
-    #user = os.environ.get('USER') or os.environ.get('USERNAME')
-    #base_path = Path("/data/users") / user / "kand/data/processed_data/"
-    #filepath = str(base_path)
-
     labels = ['astro', 'exc1', 'exc2', 'exc3', 'immune', 'inhi', 'oligo', 'opcs', 'vasc']
 
     included_labels = [labels[i] for i in to_include]

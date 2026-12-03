@@ -3,11 +3,13 @@ import numpy as np
 import seaborn as sns
 import matplotlib.pyplot as plt
 import os
+from bbtx import Project
 
-# Config:
-SHAP_PATH = "/data/shared/alzgene26/data/figures/shap/real_shap_values_ROSMAP_260513_1407.csv"
-EXPR_PATH = "/data/shared/alzgene26/data/figures/shap/real_expression_values_ROSMAP_260513_1407.csv"
-RESULTS_PATH = "/data/shared/alzgene26/data/results/binn_results/binn_test_results_260508_0940.csv" 
+# Config (data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable):
+legacy = Project.at().legacy
+SHAP_PATH = legacy / "figures" / "shap" / "real_shap_values_ROSMAP_260513_1407.csv"
+EXPR_PATH = legacy / "figures" / "shap" / "real_expression_values_ROSMAP_260513_1407.csv"
+RESULTS_PATH = legacy / "results" / "binn_results" / "binn_test_results_260508_0940.csv"
 SAVE_DIR = "figures/hierarchicalclustering"
 
 os.makedirs(SAVE_DIR, exist_ok=True)

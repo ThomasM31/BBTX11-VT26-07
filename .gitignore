@@ -12,5 +12,5 @@ preprocessing/test.py
 /simulated
 /simulated_backup
 /mnt_copy
-
-/bbtx.egg-info
+# pip install -e . build info
+*.egg-info/

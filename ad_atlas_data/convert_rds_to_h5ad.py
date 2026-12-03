@@ -5,6 +5,8 @@ import scanpy as sc
 import anndata
 import argparse
 import os
+from pathlib import Path
+from bbtx import Project
 
 # import
 r('library(Seurat)')
@@ -34,8 +36,7 @@ def rds_to_hd5a(path_to_rds, new_file):
 
 
 def run(arg):
-    user = os.environ.get('USER') or os.environ.get('USERNAME')
-    base_path = Path("/data/users") / user / "kand/data/raw_data/"
+    base_path = Project.at().raw
     path = str(base_path)
 
     ftype_old = ".rds"

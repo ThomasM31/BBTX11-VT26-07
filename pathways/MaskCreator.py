@@ -372,7 +372,7 @@ def main(
     gene_pathway_mapping = list(gene_pathway_mapping.itertuples(index=False, name=None))
     
     def remove_stale_files(file: str, data_info: str) -> None:
-        target_dir = OUTPUT_DIR / data_info
+        target_dir = OUTPUT_DIR
         if not target_dir.exists():
             return
         cell_name = file.removesuffix('.h5ad')
@@ -403,7 +403,7 @@ def main(
 
             for i, m in enumerate(matrices):
                 cell_name = file.removesuffix('.h5ad')
-                out_path = OUTPUT_DIR / data_info / f"{cell_name}_layer_{i}_mask.csv"
+                out_path = OUTPUT_DIR / f"{cell_name}_layer_{i}_mask.csv"
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 m.to_csv(out_path)
                 print(f"Saved: (Shape: {m.shape}) to {out_path}")
@@ -411,8 +411,9 @@ def main(
         except Exception as e:
             print(f"      [ERROR] could not process {file}: {e}")
 
+    # masks are written directly into OUTPUT_DIR (e.g. run.masks), not a subfolder
     data_info = INPUT_DIR.name
-    print(f'Run variables are: {data_info}')
+    print(f'Writing masks to: {OUTPUT_DIR}')
     for data_source in data_sources:
         print(f'\nCreating Mask Matrices for {data_source}')
 
