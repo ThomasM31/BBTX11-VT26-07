@@ -21,8 +21,8 @@ import anndata as ad
 from anndata.experimental import AnnCollection
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 # Own files
-import BINN.custom_train_test_split as ctts
-import BINN.data_handling as dh
+import binn.custom_train_test_split as ctts
+import binn.data_handling as dh
 
 from bbtx import Project
 

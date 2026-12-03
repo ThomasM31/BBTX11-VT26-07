@@ -4,8 +4,8 @@ from pathlib import Path
 import json
 
 # Own files
-sys.path.append(os.path.abspath("..")) # so we can import binn, binn_training
-from binn import BINN
+sys.path.append(os.path.abspath("..")) # so we can import binn_model, binn_training
+from binn_model import BINN
 import binn_training as bt
 
 import optuna

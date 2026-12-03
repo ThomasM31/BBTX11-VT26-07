@@ -1,6 +1,6 @@
-from BINN import data_handling as dh
-from BINN import custom_train_test_split as ctts
-from BINN import shap_explainer
+from binn import data_handling as dh
+from binn import custom_train_test_split as ctts
+from binn import shap_explainer
 import torch
 import torch.nn as nn
 import pandas as pd
