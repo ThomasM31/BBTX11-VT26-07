@@ -4,7 +4,6 @@ from pathlib import Path
 import sys
 
 from pathlib import Path
-import importlib.util
 import matplotlib.pyplot as plt
 import scanpy as sc
 
@@ -13,6 +12,7 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 
 from preprocessing import preprocess as pre
+from bbtx import Project
 
 def draw_umap(adata, 
               label: str, 
@@ -79,18 +79,14 @@ def draw_combined_umaps(orig_adata, proc_adata, label, save_path):
 def pipeline(
         to_include: list,
         proc_dir: Path,
-        shared_dir_mode: bool,
+        location: str | None,
         train_test_mode: bool
         ) -> None:
-    
-    path = Path(__file__).resolve().parent.parent / "pipeline_paths.py"
-    spec = importlib.util.spec_from_file_location("ppaths", path)
-    ppaths = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ppaths)   
-    
-    pp = ppaths.PipelinePaths(shared_dir_mode)
-    save_path = pp.figures_path / proc_dir
-    save_path.mkdir(parents=True, exist_ok=True)
+    # proc_dir is "<variant>/<params>[/<run_id>]"; without run_id the latest finished run
+    project = Project.at(location)
+    run = project.find_run(*Path(proc_dir).parts)
+    run.log_step("umaps", script=__file__)
+    save_path = run.figures
     
     # from int to readable labels
     included_labels = pre.get_labels(to_include)
@@ -98,12 +94,12 @@ def pipeline(
     # create empty dict
     datasets_processed = pre.get_datasets(included_labels)
     # read h5ad files, add to datasets dict
-    pre.read_intermediate(datasets_processed, pp.compl_base / proc_dir)
+    pre.read_intermediate(datasets_processed, run.processed)
     proc_dataset = datasets_processed[label]
 
     datasets_orig = pre.get_datasets(included_labels)
     # read h5ad files, add to datasets dict
-    pre.read_files(datasets_orig, pp.conv_data_path)
+    pre.read_files(datasets_orig, project.raw)
     orig_dataset = datasets_orig[label]
 
     if 'AD_status' in proc_dataset.obs.columns:
@@ -134,15 +130,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "proc_dir",
         type=Path,               
-        help="name of directory with processed data (everything after 'completed')",
+        help="the run to plot, as <variant>/<params>[/<run_id>], e.g. full_pipeline/mg_200_mc_200_mhvg1000 "
+             "(latest finished run if run_id is left out)",
     )
 
     # Optional argument
     parser.add_argument(
-        "--shared_dir_mode", 
-        type=bool,
-        default=True,
-        help="Directory to work in: shared = True, user = False. Default is True."
+        "--location",
+        default=None,
+        help="Data location: a name from bbtx/locations.py (e.g. workstation, workstation_user) "
+             "or a directory. Default: the BBTX_LOCATION / BBTX_DATA_ROOT environment variable."
     )
 
     # Optional argument
@@ -157,12 +154,12 @@ if __name__ == "__main__":
 
     to_include = args.to_include
     proc_dir = args.proc_dir
-    shared_dir_mode = args.shared_dir_mode
+    location = args.location
     train_test_mode = args.train_test_mode
 
     pipeline(
         to_include,
         proc_dir,
-        shared_dir_mode,
+        location,
         train_test_mode
         )

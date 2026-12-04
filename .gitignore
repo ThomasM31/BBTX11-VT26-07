@@ -10,4 +10,7 @@ preprocessing/test.py
 
 # folder to simulate file structure
 /simulated
+/simulated_backup
 /mnt_copy
+# pip install -e . build info
+*.egg-info/

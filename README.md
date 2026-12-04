@@ -4,6 +4,184 @@ Classifying Cellular States from Gene Expression with Interpretable Machine Lear
 Nu kör vi!
 
 
+## Setup
+Each clone of the repo gets its own virtual environment, with the project's helper
+package `bbtx` installed into it in editable mode (from the repo root):
+```
+python -m venv venv
+source venv/bin/activate          # Windows: .\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+pip install -e .
+```
+One environment per clone matters: `bbtx` records the git commit of the clone it was
+installed from, so it must be the clone whose code you run. For Jupyter, pick this
+environment's kernel.
+
+### Where the data is
+The data root is picked by a *location*. The named locations live in
+[bbtx/locations.py](bbtx/locations.py), the only file with machine-specific paths:
+
+| Location           | Data root                                   |
+|--------------------|---------------------------------------------|
+| `workstation`      | `<mount>/workspaces/shared`                 |
+| `workstation_user` | `<mount>/workspaces/<user>`                 |
+| `simulated`        | `simulated/` in the repo (small test data)  |
+
+The location is chosen in this order:
+1. In code: `Project.at("workstation")`, or a directory path. Scripts take `--location <name or dir>`.
+2. The `BBTX_DATA_ROOT` environment variable (a directory path).
+3. The `BBTX_LOCATION` environment variable (a name from the table).
+
+Normally you set one of the environment variables once, e.g. in `~/.bashrc`, and
+never pass a location in code:
+```
+export BBTX_LOCATION=workstation          # shared data
+# or: export BBTX_DATA_ROOT=/some/data/dir
+```
+The notebooks currently say `Project.at("workstation_user")`. Change that to
+`Project.at()` to use your environment variable instead. A Jupyter kernel only
+sees environment variables that were set before Jupyter started.
+
+## File management
+Everything lives under the data root, laid out the same way on every machine:
+```
+<root>/
+  reactome/                         Reactome assets, shared by all datasets
+  datasets/<dataset>/               rosmap (train/test), gse157827 (generalisability)
+    raw/                            converted .h5ad input
+    metadata/                       subject metadata
+    interim/                        intermediates shared by runs (expr_counts, hvg_lists, ...)
+    figures/                        figures spanning several runs
+    legacy/                         old outputs that couldn't be tied to one run
+    runs/<variant>/<params>/<run_id>/
+      run.json                      who, when, which commit, settings, later steps
+      provenance/                   uncommitted code changes (git diff) per step
+      stratified/ processed/ masks/ models/binn/ results/{binn,svm,shap}/ figures/
+```
+- **variant:** the preprocessing pipeline, e.g. `full_pipeline`, `danish` or `hvg_non_pseudo`.
+- **params:** the settings string, e.g. `mg_200_mc_200_mhvg1000`.
+- **run_id:** `<YYMMDD_HHMMSS>_<user>`, e.g. `261202_153000_isabell`.
+
+More details are at the top of [bbtx/paths.py](bbtx/paths.py).
+
+### Runs
+**Preprocessing starts a new run every time.** Each run gets a new timestamped
+folder, so nothing is overwritten, even when the same settings are run twice or by
+two people at once. In [pipeline_full.ipynb](preprocessing/pipeline_full.ipynb):
+- **`NOTE`:** describe what is different about this run, e.g. `"mito threshold 10"`.
+- **Last cell, `run.finish()`:** marks the run as finished. Only finished runs are
+  picked up by the later steps, so a half-done run is never used by mistake.
+
+**Later steps build on a run.** Masks, BINN, SHAP, SVM and plots work on an existing
+preprocessing run:
+- **Which run:** they use the latest *finished* run with the given variant and
+  params. To pick a specific one, set `RUN_ID = "261202_153000_isabell"` in the
+  notebook or script.
+- **Where outputs go:** into that run's folder.
+- **What is recorded:** a step entry in its `run.json`.
+
+**`run.json` records** the settings and note, the date and time, the user and
+machine, and the git commit and branch, with whether there were uncommitted
+changes. Those changes are saved as a diff in `provenance/`. For notebooks, only
+code and text cells are compared; outputs are ignored, so simply re-running a
+notebook doesn't count as a change.
+
+Restart the Jupyter kernel after pulling or editing `bbtx`, since a running kernel
+keeps the old version in memory.
+
+### In code
+```python
+from bbtx import Project
+
+project = Project.at()                      # location from the environment variables
+project.raw, project.metadata, project.reactome
+
+# preprocessing: start a new run
+run = project.new_run("full_pipeline", "mg_200_mc_200_mhvg1000",
+                      settings={...}, note="what is different this time")
+... write to run.stratified / run.processed ...
+run.finish()
+
+# later steps: the latest finished run (or pass a run id as the third argument)
+run = project.find_run("full_pipeline", "mg_200_mc_200_mhvg1000")
+run.log_step("masks", n_layers=4)
+... read run.processed, write run.masks / run.binn_models / run.binn_results ...
+
+# the generalisability cohort
+gen = Project.at(dataset="gse157827")
+```
+Input folders (`raw`, `metadata`, `reactome`) are never created automatically.
+Output folders are created the first time you use them.
+
+### Looking at runs
+```
+python -m bbtx                                   # folders + all runs, oldest first
+python -m bbtx --variant full_pipeline           # runs of one pipeline only
+python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000            # latest run
+python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID     # one run
+```
+- **The run list** shows each run's id, status (finished or UNFINISHED), commit,
+  branch, steps and note. A `+changes` after the commit means it ran with
+  uncommitted code.
+- **`--run`** shows one run's folders and its full `run.json`.
+
+All commands accept `--location` and `--dataset`.
+
+## Migrating data from the old layout
+Data from before `bbtx` (`processed_data/completed/...`, `PathwayData/...`,
+`figures/...`, `results/...`) can be moved into the new layout with
+`bbtx.migrate_layout`. It works like this:
+- **Dry run by default:** it only prints the planned moves; add `--apply` to move.
+- **Moves, never copies or overwrites:** the moves are renames, instant on the same
+  disk. A file that already exists at the destination is left where it is and
+  reported.
+- **Log:** every move is written to `<new root>/migration_log_<time>.tsv`.
+- **Old runs** become `runs/<variant>/<params>/<YYMMDD_HHMMSS>_migrated/`:
+  - dated by their newest file
+  - marked finished, with the code version recorded as unknown
+- **Anything that can't be tied to one run** goes to `datasets/<dataset>/legacy/`,
+  e.g. old `results/`, unkeyed split files, and SHAP figures.
+- **Runs already in the new layout without a run id** are upgraded the same way, so
+  the command is safe to run again.
+
+Steps:
+1. Make sure nobody is running jobs on the data, and that nothing still uses the
+   old `pipeline_paths*.py` code.
+2. Dry run, and read the output, especially the conflicts and leftovers at the end:
+   ```
+   python -m bbtx.migrate_layout --old-data <old data folder> --new-root <new root>
+   ```
+3. Run the same command with `--apply`.
+4. Check the result with `python -m bbtx --location <new root>`.
+
+Options:
+
+| Option            | Use                                                                     |
+|-------------------|-------------------------------------------------------------------------|
+| `--old-data`      | old folder containing `processed_data/`, `figures/`, `results/`, ...    |
+| `--new-root`      | new data root (a directory path)                                        |
+| `--old-pathways`  | old `PathwayData/` if not inside `--old-data`                           |
+| `--no-pathways`   | skip `PathwayData` (already moved with another dataset)                 |
+| `--dataset`       | target dataset (default `rosmap`; `gse157827` for generalisability)     |
+| `--tag`           | run id suffix (default `migrated`)                                      |
+
+Examples:
+```
+# workstation: the shared folder, then each person's old workspace into shared
+python -m bbtx.migrate_layout --old-data <mount>/workspaces/shared/data --new-root <mount>/workspaces/shared
+python -m bbtx.migrate_layout --old-data <mount>/workspaces/$USER --new-root <mount>/workspaces/shared \
+    --tag migrated_$USER
+
+# the generalisability cohort, into the same root (PathwayData already moved)
+python -m bbtx.migrate_layout --old-data <old test data folder> --new-root <mount>/workspaces/shared \
+    --dataset gse157827 --no-pathways
+
+# local simulated data (Windows)
+python -m bbtx.migrate_layout --old-data simulated\data --old-pathways simulated\PathwayData --new-root simulated
+```
+Use `--tag migrated_<name>` when moving a personal workspace into shared, so it's
+clear whose runs they were.
+
 ## Cite 
 ```
 @article{BBTX11-VT26-07,

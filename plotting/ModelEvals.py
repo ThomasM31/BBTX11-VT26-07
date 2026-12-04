@@ -9,11 +9,11 @@ from sklearn.metrics import roc_curve, auc, confusion_matrix
 import numpy.typing as npt
 from typing import Tuple, Optional
 
-import pipeline_paths as ppaths
+from bbtx import Project
 
 # Global configuration and directory setup
-pp = ppaths.PipelinePaths(True)
-SAVE_DIR = pp.figures_path / 'model_eval'
+# (data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable)
+SAVE_DIR = Project.at().figures / 'model_eval'
 N_BOOTSTRAP = 1000
 RANDOM_SEED = 42
 os.makedirs(SAVE_DIR, exist_ok=True)
@@ -120,9 +120,10 @@ def run_CM(in_path: str, out_path: str, label: str) -> None:
 
 if __name__ == "__main__":
 
-    binn_path = '/data/shared/alzgene26/data/results/binn_results/binn_test_results_260508_0940.csv'
-    svm_path = '/data/shared/alzgene26/data/results/svm_results/svm_test_results_260512_0806.csv'
-    gen_path = '/data/shared/alzgene26/data/results/binn_results/gen_test_results_260508_0940_conv.csv'
+    legacy_results = Project.at().legacy / 'results'
+    binn_path = legacy_results / 'binn_results' / 'binn_test_results_260508_0940.csv'
+    svm_path = legacy_results / 'svm_results' / 'svm_test_results_260512_0806.csv'
+    gen_path = legacy_results / 'binn_results' / 'gen_test_results_260508_0940_conv.csv'
     run_roc(binn_path, svm_path)
     
     run_CM(svm_path, 'svm_evaluation_en_260512_0806.png', 'SVM (ROSMAP)')

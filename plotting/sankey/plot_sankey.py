@@ -11,17 +11,22 @@ from bokeh.models import LinearColorMapper, ColorBar, FixedTicker
 hv.extension('bokeh')
 
 
-import pipeline_paths as ppaths
+from bbtx import Project
 
 # Global configuration and directory setup
-pp = ppaths.PipelinePaths(True)
-save_path: Path = pp.figures_path_shap / 'sankey'
+# (data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable)
+project = Project.at()
+RUN_ID = None  # None = latest finished run; or e.g. '261202_153000_isabell'
+run = project.find_run('full_pipeline', 'mg_200_mc_200_mhvg1000', RUN_ID)
+save_path: Path = run.figures / 'sankey'
+save_path.mkdir(parents=True, exist_ok=True)
+run.log_step("sankey", script=__file__)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 readable_labels: dict[str, str] = {}
-with open('/data/shared/alzgene26/data/PathwayData/ReactomePathways.gmt', "r") as file:
+with open(project.reactome / 'ReactomePathways.gmt', "r") as file:
     for line in file:
         line_objs = line.split('\t')
         if len(line_objs) >= 2:
@@ -406,7 +411,7 @@ def plot_sankey(
     return layout
 
 
-shap_data = pd.read_pickle('/data/shared/alzgene26/data/results/binn_model/shap_explanation_layered_260508_0940.pkl')
+shap_data = pd.read_pickle(project.legacy / 'results' / 'binn_model' / 'shap_explanation_layered_260508_0940.pkl')
 
 plot_sankey(shap_data, 10, save_path / 'sankey_top_10.html', output_node_label='AD')
 
