@@ -1009,22 +1009,30 @@ def plot_loss_accuracy(history:dict, path:Path, data_info:str, time:str):
     fig.savefig(path / f'{time}_training_curves_{data_info}.png')
     plt.show()
 
-def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str, time:str, normalize:str = 'true') -> None:
+def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str, time: str, normalize: str | None = 'true') -> None:
     """
-    Confusion matrix plotting function for BINN 
+    Confusion matrix plotting function for BINN.
+    Each cell shows the raw count and, if normalize is set, the normalized value.
     """
     y_test = df_res["y_true"]
     # Convert probs to predictions
     df_res['y_pred'] = (df_res['y_prob'] > 0.5).astype(int)
     y_pred = df_res["y_pred"]
 
-    cm = confusion_matrix(y_test, y_pred, normalize=normalize)
-    cmap = plt.get_cmap('Blues')
-    cmd = ConfusionMatrixDisplay(cm, display_labels=["Healthy", "AD"])
-    cmd.plot(cmap=cmap)
+    cm_counts = confusion_matrix(y_test, y_pred)
+    cm_plot = confusion_matrix(y_test, y_pred, normalize=normalize) if normalize else cm_counts
+
+    cmd = ConfusionMatrixDisplay(cm_plot, display_labels=["Healthy", "AD"])
+    cmd.plot(cmap=plt.get_cmap('Blues'), values_format='.2f' if normalize else 'd')
+
+    # Overwrite each cell's text with "count\n(normalized)"
+    if normalize:
+        for i in range(cm_counts.shape[0]):
+            for j in range(cm_counts.shape[1]):
+                cmd.text_[i, j].set_text(f"{cm_counts[i, j]}\n({cm_plot[i, j]:.1%})")
 
     plt.title("Confusion Matrix (BINN)")
-    plt.savefig(save_path / f'{time}_confusion_matrix_BINN_{data_info}.png')
+    plt.savefig(save_path / f'{time}_confusion_matrix_BINN_{data_info}.png', bbox_inches='tight')
     plt.show()
     plt.close()
 
