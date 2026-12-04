@@ -55,7 +55,7 @@ def read_files(datasets: dict, filepath: Path) -> dict:
 def combine_files(cell_types: list[str], in_path:Path):
     input_files = [c + '.h5ad' for c in cell_types]
     raw_names = [c.replace('_combined','') for c in cell_types]
-    combined_file = in_path / f'{'_'.join(raw_names)}_combined.h5ad'
+    combined_file = in_path / f"{'_'.join(raw_names)}_combined.h5ad"
     if not combined_file.exists():
         data = [ad.read_h5ad(in_path / f'{i}') for i in input_files]
         adata_combined = ad.concat(data, join='outer')
