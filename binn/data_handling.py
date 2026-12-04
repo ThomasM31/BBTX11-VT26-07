@@ -764,7 +764,7 @@ def run_cross_validation(
         layers_list:list, 
         tensor_masks:list, 
         device, 
-        metric: Metric,
+        metric: Union[str, Metric],
         lr=4e-3,
         weight_decay=0.123,
         batch_size=32,
@@ -782,6 +782,8 @@ def run_cross_validation(
     Returns:
         Per fold AUCs at a shared epoch, and the epoch (1-indexed, number of epochs to train)
     """
+    metric = get_metric(metric)  # accept a name like 'roc_auc' as well as a Metric
+
     # Prepare indices and labels
     X_indices = np.arange(adata.n_obs)
     y_labels = adata.obs['AD_status'].values.astype(float)
@@ -913,7 +915,7 @@ def hyperparameter_tuning_optuna(adata,
                                 layers_list:list, 
                                 tensor_masks:list,
                                 device,
-                                metric: Union[str, Metric] = "roc_auc",
+                                metric: Union[str, Metric],
                                 batch_size=32,
                                 activation_fn=nn.Tanh(),
                                 k=5, 
