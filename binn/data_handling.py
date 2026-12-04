@@ -982,62 +982,30 @@ def save_test_results(model, test_loader, device, input_info, save_path: Path, t
     print(f"Saved: {f}")
     return df_res
 
+def plot_loss_accuracy(history:dict, path:Path, data_info:str, time:str):
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    # Loss plot
+    axes[0].plot(history['train_loss'], label='Training Loss', color='royalblue', linewidth=2)
+    axes[0].plot(history['test_loss'], label='Testing Loss', color='orange', linestyle='--', linewidth=2)
+    axes[0].set_title('Loss', fontsize=14)
+    axes[0].set_xlabel('Epochs', fontsize=12)
+    axes[0].set_ylabel('Loss (BCE)', fontsize=12)
+    axes[0].legend()
+    axes[0].grid(alpha=0.3)
 
-def hyperparameter_tuning_optuna_mean_curve(adata, 
-                                in_features:int, 
-                                layers_list:list, 
-                                tensor_masks:list, 
-                                device, 
-                                batch_size=32,
-                                activation_fn=nn.Tanh(),
-                                k=5, 
-                                epochs=150) -> dict:
-    """
-    Hyperparameter tune the BINN model in regard to learning rate and weight decay
-    """
-    def objective(trial) -> float:
-        # Let Optuna suggest the hyperparameters for this run
-        lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
-        weight_decay = trial.suggest_float("weight_decay", 1e-4, 1e-1, log=True)
-        dropout = trial.suggest_float("dropout", 0.1, 0.5, log=True)
-        
-        # Run mean curve CV function
-        fold_aucs, best_epoch = run_cross_validation_mean_curve(
-            adata, 
-            in_features, 
-            layers_list, 
-            tensor_masks, 
-            device, 
-            lr=lr, 
-            weight_decay=weight_decay, 
-            batch_size=batch_size, 
-            dropout=dropout,
-            activation_fn=activation_fn,
-            k=k, 
-            epochs=epochs
-            )
-        
-        trial.set_user_attr("best_epoch", best_epoch)
-        return float(np.mean(fold_aucs))
+    # Accuracy plot
+    axes[1].plot(history['train_acc'], label='Training Accuracy', color='green', linewidth=2)
+    axes[1].plot(history['test_acc'], label='Testing Accuracy', color='red', linestyle='--', linewidth=2)
+    axes[1].set_title('Accuracy', fontsize=14)
+    axes[1].set_xlabel('Epochs', fontsize=12)
+    axes[1].set_ylabel('Accuracy', fontsize=12)
+    axes[1].legend()
+    axes[1].grid(alpha=0.3)
 
-    # Create the study and optimize!
-    print("Starting Optuna Hyperparameter Search...")
-    study = optuna.create_study(direction="maximize")
-
-    # Run 30 trials (takes time, but worth it)
-    study.optimize(objective, n_trials=30)
-
-    best = study.best_trial
-
-    # View the results
-    print("\n=== Best Hyperparameters ===")
-    print(study.best_params)
-    print(f"Best ROC-AUC: {study.best_value:.4f} found at epoch {best}")
-
-    return {**best.params, 
-            "epochs":best.user_attrs["best_epoch"],
-            "tune_total_epochs": epochs,
-            "cv_auc": best.value}
+    plt.suptitle('BINN Training Diagnostics', fontsize=16)
+    plt.tight_layout()
+    fig.savefig(path / f'{time}_training_curves_{data_info}.png')
+    plt.show()
 
 def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str, time:str, normalize:str = 'true') -> None:
     """
