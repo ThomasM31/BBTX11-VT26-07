@@ -51,6 +51,11 @@ Typical use::
     training.log_step("result", cell_type="exc1", test_auc=0.71)
     training.finish()
 
+    # record errors: anything raised in the block is saved under "failures"
+    # (error, traceback, code version) and then raised again
+    with training.recording():
+        ...train...
+
     # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
     training = run.find_training("binn")
     training.log_step("shap", note="...")
@@ -69,6 +74,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
+import traceback
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -80,6 +89,7 @@ DEFAULT_DATASET = "rosmap"
 DEFAULT_PARAMS = "default"  # for variants without settings, e.g. danish
 RUN_FILE = "run.json"
 TRAINING_FILE = "training.json"
+MAX_TRACEBACK_CHARS = 20_000  # keep run.json / training.json small
 
 
 def _out(path: Path) -> Path:
@@ -168,10 +178,52 @@ class _Record:
         self._save(info)
 
     def finish(self) -> None:
-        """Mark as complete; ``find_run`` / ``find_training`` only pick finished ones."""
+        """Mark as complete; ``find_run`` / ``find_training`` only pick finished ones.
+
+        Failures recorded earlier (``fail``, ``recording``) are kept as history."""
         info = self.info
         info["finished"] = provenance.now().isoformat(timespec="seconds")
         self._save(info)
+
+    @property
+    def failures(self) -> list[dict]:
+        """Errors recorded by ``fail`` / ``recording``, oldest first."""
+        return self.info.get("failures") or []
+
+    def fail(self, exc: BaseException, *, note: str | None = None) -> None:
+        """Record that the work stopped with ``exc``: when, by whom, with which code,
+        the error and its traceback. Added to the ``failures`` list, so a record that is
+        resumed and fails again keeps every failure. Does not change ``finished``."""
+        tb = "".join(traceback.format_exception(exc))
+        if len(tb) > MAX_TRACEBACK_CHARS:
+            tb = "[... start truncated by bbtx ...]\n" + tb[-MAX_TRACEBACK_CHARS:]
+        error = type(exc).__name__ + (f": {exc}" if str(exc) else "")
+        entry = {"error": error, "note": note or None,
+                 **_context(self.dir, "failed"), "traceback": tb}
+        info = self.info
+        info.setdefault("failures", []).append(entry)
+        self._save(info)
+
+    @contextmanager
+    def recording(self, note: str | None = None) -> Generator[_Record, None, None]:
+        """Record any error raised inside the block with ``fail``, then re-raise it::
+
+            with training.recording():
+                ...train...
+            training.finish()
+
+        Also records the notebook's stop button (KeyboardInterrupt). Cannot see the
+        process being killed (out of memory, killed job, crash): those records just stay
+        unfinished. Does not call ``finish`` itself."""
+        try:
+            yield self
+        except BaseException as exc:
+            try:
+                self.fail(exc, note=note)
+            except Exception as record_error:  # never hide the original error
+                print(f"bbtx: could not record the failure in {self.dir}: {record_error!r}",
+                      file=sys.stderr)
+            raise
 
     def _summary_fields(self) -> tuple[str, str, str, str, str]:
         info = self.info
@@ -179,7 +231,12 @@ class _Record:
         commit = (git.get("commit") or "")[:8] or "no-git"
         if git.get("dirty"):
             commit += "+changes"
-        state = "finished" if info.get("finished") else "UNFINISHED"
+        if info.get("finished"):
+            state = "finished"
+        elif info.get("failures"):
+            state = "FAILED"
+        else:
+            state = "UNFINISHED"
         steps = ",".join(s["step"] for s in info.get("steps", []))
         return state, commit, git.get("branch", ""), steps, info.get("note") or ""
 

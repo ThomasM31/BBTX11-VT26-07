@@ -10,6 +10,10 @@
     python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 --training TRAINING_ID
                                                      # finds the run holding that training
 
+Runs and trainings show as finished, FAILED (stopped with an error recorded by
+``with run.recording():`` / ``with training.recording():``) or UNFINISHED (still
+going, or killed before it could record why).
+
 Add a note afterwards (RUN_ID, and TRAINING_ID if used, must be given explicitly):
 
     python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --note "use this one"
@@ -58,7 +62,12 @@ def describe(rec: _Record) -> str:
     lines.append(f"created   {_when(created.get('time'))} by {created.get('user') or '?'}"
                  f" on {created.get('host') or '?'}")
     lines.append(f"code      {_code(created)}")
-    lines.append(f"finished  {_when(info['finished']) if info.get('finished') else 'NOT FINISHED'}")
+    failures = info.get("failures") or []
+    if info.get("finished"):
+        finished = _when(info["finished"])
+    else:
+        finished = "NOT FINISHED, FAILED" if failures else "NOT FINISHED"
+    lines.append(f"finished  {finished}")
     if info.get("note"):
         lines.append(f"note      {info['note']}")
     if info.get("settings"):
@@ -76,7 +85,24 @@ def describe(rec: _Record) -> str:
         if s.get("details"):
             lines.append("     " + json.dumps(s["details"], default=str))
         lines += _notes(s.get("notes"), "     ")
+
+    if failures:
+        lines += ["", "Failures (full tracebacks: --json):"]
+    for i, f in enumerate(failures, 1):
+        lines.append(f"  {i}. {_when(f.get('time'))}  {f.get('error')}  by {f.get('user') or '?'}"
+                     f"  code {_code(f)}")
+        if f.get("note"):
+            lines.append(f"     note: {f['note']}")
+        where = _last_frame(f.get("traceback") or "")
+        if where:
+            lines.append(f"     at {where}")
     return "\n".join(lines)
+
+
+def _last_frame(tb: str) -> str:
+    """The innermost 'File "...", line N, in f' line of a traceback."""
+    frames = [line.strip() for line in tb.splitlines() if line.strip().startswith("File ")]
+    return frames[-1] if frames else ""
 
 
 def main() -> None:
