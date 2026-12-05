@@ -31,7 +31,8 @@ and ``run.masks`` is ``.../masks``. The full layout under the data root:
 pseudo_non_hvg, ...) and ``params`` the settings string, e.g. "mg_200_mc_200_mhvg1000".
 ``run_id`` and ``training_id`` are "<YYMMDD_HHMMSS>_<user>": a new one every time
 preprocessing or training starts, so nothing is ever overwritten, even when two
-people run the same settings at the same time.
+people run the same settings at the same time. A training can also get a label,
+"<YYMMDD_HHMMSS>_<user>_<label>", to make it easier to find.
 
 Typical use::
 
@@ -46,7 +47,7 @@ Typical use::
     ...write to run.masks...
 
     # training: a new training folder on that run
-    training = run.new_training("binn", settings={...}, note="...")
+    training = run.new_training("binn", settings={...}, note="...", label="lr1e-3")
     ...write to training.models / training.results...
     training.log_step("result", cell_type="exc1", test_auc=0.71)
     training.finish()
@@ -108,14 +109,21 @@ def _stamp() -> str:
     return provenance.now().strftime("%y%m%d_%H%M%S")
 
 
-def _new_folder(base: Path) -> str:
-    """Create ``base/<YYMMDD_HHMMSS>_<user>`` and return its name. The folder is
+def _clean_label(label: str | None) -> str:
+    """A label made safe for a folder name: letters, digits, ``_`` and ``-``; any other
+    characters (spaces, dots, slashes...) become ``-``. "lr 1e-3/drop.5" -> "lr-1e-3-drop-5"."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", label or "").strip("-_")
+
+
+def _new_folder(base: Path, label: str | None = None) -> str:
+    """Create ``base/<YYMMDD_HHMMSS>_<user>[_<label>]`` and return its name. The folder is
     created exclusively, so two processes starting in the same second get different ids."""
     user = re.sub(r"[^A-Za-z0-9_-]", "", current_user()) or "user"
+    label = _clean_label(label)
     stamp = _stamp()
     base.mkdir(parents=True, exist_ok=True)
     for n in range(100):
-        name = f"{stamp}_{user}" + (f"_{n}" if n else "")
+        name = f"{stamp}_{user}" + (f"_{label}" if label else "") + (f"_{n}" if n else "")
         try:
             (base / name).mkdir()
             return name
@@ -392,15 +400,19 @@ class Run(_Record):
 
     # --- trainings --------------------------------------------------------------
     def new_training(self, model: str, *, settings: dict | None = None,
-                     note: str | None = None) -> Training:
+                     note: str | None = None, label: str | None = None) -> Training:
         """Start a new training on this run's data: a fresh, timestamped folder plus
         ``training.json``. ``model``: e.g. "binn" or "svm". ``settings``: epochs,
-        learning rate, cell types... ``note``: what is different about this training."""
-        training_id = _new_folder(self.dir / "trainings")
+        learning rate, cell types... ``note``: what is different about this training.
+        ``label``: a short tag added to the folder name to find it easily, e.g.
+        "lr1e-3" gives ``<YYMMDD_HHMMSS>_<user>_lr1e-3``. Characters other than letters,
+        digits, ``_`` and ``-`` become ``-``."""
+        training_id = _new_folder(self.dir / "trainings", label)
         training = Training(self, training_id)
         training._save({
             "training_id": training_id,
             "model": model,
+            "label": _clean_label(label) or None,
             "run": f"{self.variant}/{self.params}/{self.run_id}",
             "note": note or None,
             "settings": settings or {},

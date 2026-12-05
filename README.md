@@ -197,7 +197,9 @@ run.log_step("masks", note="optional", n_layers=4)
 ... read run.processed, write run.masks ...
 
 # training: a new training folder on that run
-training = run.new_training("binn", settings={...}, note="what is different this time")
+# label (optional) is added to the folder name: <YYMMDD_HHMMSS>_<user>_lr1e-3
+training = run.new_training("binn", settings={...}, note="what is different this time",
+                            label="lr1e-3")
 ... write training.models / training.results ...
 training.log_step("result", cell_type="exc1", test_auc=0.71)
 training.finish()
