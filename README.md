@@ -97,6 +97,65 @@ preprocessed data and masks never mixes or overwrites their files. In
 - **`training.finish()`** at the end marks the training as finished. Later steps,
   such as SHAP, use the latest finished training unless given a training id.
 
+### Failed runs and trainings
+A run or training that stops before `finish()` stays unfinished, so later steps
+never use it. To also record *why* it stopped, put the work inside
+`with run.recording():` or `with training.recording():`:
+- **An error, or the stop button,** inside the block is added to the record's
+  `failures` list: the time, the user, the error, its traceback and the code
+  version (uncommitted changes go to `provenance/`). The error is then raised as
+  usual, so the notebook still stops and shows it.
+- **A block only covers one notebook cell.** Wrap the long cells, e.g. the training
+  loop.
+- **A killed process is not recorded**, e.g. when the kernel runs out of memory or
+  a job is cancelled. The record just stays UNFINISHED.
+- **If the work is resumed and finished later,** `finish()` marks it finished and
+  the earlier failures are kept as history.
+- **`training.fail(exc, note=...)`** records a caught error by hand, e.g. one
+  cell type that failed while the loop goes on.
+
+### Resuming a failed or stopped run or training
+There is no automatic resume. Re-running a notebook from the top always starts a
+**new** run or training, because `new_run` / `new_training` create a fresh folder.
+The stopped one is left as it is: FAILED or UNFINISHED, and skipped by later steps.
+There are two ways to carry on.
+
+**1. Start again (simplest, and the only option for preprocessing).** Fix the problem
+and re-run the whole notebook. Then add a note to the stopped one, so others know
+it was replaced:
+```
+python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 OLD_RUN_ID --note "failed: out of memory, redone as NEW_RUN_ID"
+python -m bbtx --run ... RUN_ID --training OLD_TRAINING_ID --note "stopped at Mic_combined, redone as NEW_TRAINING_ID"
+```
+You may delete the old folder if you're sure nothing in it is needed.
+
+**2. Continue the same training (BINN, to skip cell types that are already done).**
+Each finished cell type has a result step in `training.json`, and its files are in
+the training folder. To run only the missing ones in the same folder, change the
+training cell of the notebook before running it:
+```python
+# instead of training = run.new_training(...):
+training = run.find_training(training_id="261202_153000_isabell")  # the stopped one
+now = training.info["settings"]["started_as"]   # same time stamp, so file names match
+done = {s["details"]["cell_type"] for s in training.info["steps"]
+        if s["step"].endswith("result")}
+cell_types = [c for c in cell_types if c not in done]
+
+with training.recording():
+    ...the loop as before...
+training.finish()
+```
+- **A cell type that stopped partway is started over** from epoch 0, since only
+  the best model so far is saved, not the full training state.
+- **Hyperparameters** already saved for a cell type are reused if
+  `TUNE_HYPERPARAMETERS = False`.
+- **Use the same code and settings** as the stopped training. Otherwise its cell
+  types are no longer comparable. If they differ, start a new training (option 1).
+- **`summary.csv` only lists the cell types run in this go.** The earlier ones are
+  in `training.json` and their own result files.
+- **`finish()`** then marks the training finished. Its failures stay listed as
+  history.
+
 ### Notes
 Runs, trainings and their steps can each have a note:
 - **When starting:** `NOTE` in the notebooks, or `note=` in code.
@@ -143,6 +202,11 @@ training = run.new_training("binn", settings={...}, note="what is different this
 training.log_step("result", cell_type="exc1", test_auc=0.71)
 training.finish()
 
+# record errors: an error raised in the block is saved in training.json, then raised again
+with training.recording():
+    ... train ...
+training.finish()
+
 # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
 training = run.find_training("binn")
 training.log_step("shap", note="optional")
@@ -166,7 +230,7 @@ python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID     # one run
 python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training              # latest training
 python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training TRAINING_ID  # one training
 ```
-- **The run list** shows each run's id, status (finished or UNFINISHED), commit,
+- **The run list** shows each run's id, status (finished, FAILED or UNFINISHED), commit,
   branch, steps, number of trainings and note. A `+changes` after the commit means
   it ran with uncommitted code.
 - **`--run`** shows one run's folders, settings, notes and numbered steps, and

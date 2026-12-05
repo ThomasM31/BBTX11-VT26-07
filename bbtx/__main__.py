@@ -7,6 +7,12 @@
                                                      # (latest run if no RUN_ID)
     python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training [TRAINING_ID]
                                                      # one training (latest if no id)
+    python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 --training TRAINING_ID
+                                                     # finds the run holding that training
+
+Runs and trainings show as finished, FAILED (stopped with an error recorded by
+``with run.recording():`` / ``with training.recording():``) or UNFINISHED (still
+going, or killed before it could record why).
 
 Add a note afterwards (RUN_ID, and TRAINING_ID if used, must be given explicitly):
 
@@ -56,7 +62,12 @@ def describe(rec: _Record) -> str:
     lines.append(f"created   {_when(created.get('time'))} by {created.get('user') or '?'}"
                  f" on {created.get('host') or '?'}")
     lines.append(f"code      {_code(created)}")
-    lines.append(f"finished  {_when(info['finished']) if info.get('finished') else 'NOT FINISHED'}")
+    failures = info.get("failures") or []
+    if info.get("finished"):
+        finished = _when(info["finished"])
+    else:
+        finished = "NOT FINISHED, FAILED" if failures else "NOT FINISHED"
+    lines.append(f"finished  {finished}")
     if info.get("note"):
         lines.append(f"note      {info['note']}")
     if info.get("settings"):
@@ -74,7 +85,24 @@ def describe(rec: _Record) -> str:
         if s.get("details"):
             lines.append("     " + json.dumps(s["details"], default=str))
         lines += _notes(s.get("notes"), "     ")
+
+    if failures:
+        lines += ["", "Failures (full tracebacks: --json):"]
+    for i, f in enumerate(failures, 1):
+        lines.append(f"  {i}. {_when(f.get('time'))}  {f.get('error')}  by {f.get('user') or '?'}"
+                     f"  code {_code(f)}")
+        if f.get("note"):
+            lines.append(f"     note: {f['note']}")
+        where = _last_frame(f.get("traceback") or "")
+        if where:
+            lines.append(f"     at {where}")
     return "\n".join(lines)
+
+
+def _last_frame(tb: str) -> str:
+    """The innermost 'File "...", line N, in f' line of a traceback."""
+    frames = [line.strip() for line in tb.splitlines() if line.strip().startswith("File ")]
+    return frames[-1] if frames else ""
 
 
 def main() -> None:
@@ -114,6 +142,22 @@ def main() -> None:
                      "explicitly, so it can't land on the wrong one")
     if args.step and not args.note:
         parser.error("--step only goes with --note")
+
+    if args.training and not run_id:
+        # A training id without a run id: look for the run that holds it,
+        # instead of only searching the latest run.
+        holders = [r for r in project.runs(variant, params)
+                   if (r.dir / "trainings" / args.training).is_dir()]
+        if not holders:
+            elsewhere = [r for r in project.runs()
+                         if (r.dir / "trainings" / args.training).is_dir()]
+            hint = ("; it is in " + ", ".join(f"{r.variant}/{r.params}/{r.run_id}"
+                                              for r in elsewhere)) if elsewhere else ""
+            sys.exit(f"No training {args.training!r} in any {variant}/{params} run{hint}")
+        if len(holders) > 1:
+            sys.exit(f"Training {args.training!r} exists in several runs: "
+                     + ", ".join(r.run_id for r in holders) + ". Give the RUN_ID.")
+        run_id = holders[0].run_id
 
     run = project.find_run(variant, params, run_id, finished_only=False)
     rec: _Record = run
