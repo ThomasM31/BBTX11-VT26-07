@@ -7,6 +7,8 @@
                                                      # (latest run if no RUN_ID)
     python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training [TRAINING_ID]
                                                      # one training (latest if no id)
+    python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 --training TRAINING_ID
+                                                     # finds the run holding that training
 
 Add a note afterwards (RUN_ID, and TRAINING_ID if used, must be given explicitly):
 
@@ -114,6 +116,22 @@ def main() -> None:
                      "explicitly, so it can't land on the wrong one")
     if args.step and not args.note:
         parser.error("--step only goes with --note")
+
+    if args.training and not run_id:
+        # A training id without a run id: look for the run that holds it,
+        # instead of only searching the latest run.
+        holders = [r for r in project.runs(variant, params)
+                   if (r.dir / "trainings" / args.training).is_dir()]
+        if not holders:
+            elsewhere = [r for r in project.runs()
+                         if (r.dir / "trainings" / args.training).is_dir()]
+            hint = ("; it is in " + ", ".join(f"{r.variant}/{r.params}/{r.run_id}"
+                                              for r in elsewhere)) if elsewhere else ""
+            sys.exit(f"No training {args.training!r} in any {variant}/{params} run{hint}")
+        if len(holders) > 1:
+            sys.exit(f"Training {args.training!r} exists in several runs: "
+                     + ", ".join(r.run_id for r in holders) + ". Give the RUN_ID.")
+        run_id = holders[0].run_id
 
     run = project.find_run(variant, params, run_id, finished_only=False)
     rec: _Record = run
