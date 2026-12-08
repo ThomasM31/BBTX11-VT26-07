@@ -13,6 +13,13 @@ Each old run becomes runs/<variant>/<params>/<YYMMDD_HHMMSS>_migrated/, dated by
 its newest file, with a run.json marking it as migrated (code version unknown).
 Runs already in the new layout but without a run id are upgraded the same way.
 
+Model files saved directly in a run (models/binn/, results/binn/, results/shap/,
+results/svm/, from before training folders existed) are grouped into
+trainings/<YYMMDD_HHMM>00_migrated/ by the time stamp in their file names, e.g.
+"261203_1422_best_model_exc1.pt". Files without a time stamp stay where they are.
+If a run itself is being given a run id in the same go, run the command once more
+to group its model files.
+
 Examples (old layout -> new):
 
     # workstation: the shared folder, then each person's old workspace into shared
@@ -29,12 +36,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from bbtx.paths import DEFAULT_DATASET, DEFAULT_PARAMS, RUN_FILE
+from bbtx.paths import DEFAULT_DATASET, DEFAULT_PARAMS, RUN_FILE, TRAINING_FILE
 
 INTERIM = ["expr_counts", "filter_genes", "hvg_lists", "hvg_common"]
 RUN_PLACEHOLDER = "<run_id>"
@@ -42,6 +50,11 @@ MERGED = Path("<merged>")  # marker used by expand()
 OLD_FOLDERS = ["conv_data", "raw_data", "supplementary_data", "processed_data", "figures",
                "results", "PathwayData"]
 RUN_CONTENTS = {"stratified", "processed", "masks", "models", "results", "figures", "params.json"}
+
+# model files saved directly in a run: (folder in the run, model, folder in the training)
+RUN_LEVEL_MODEL_FILES = [("models/binn", "binn", "models"), ("results/binn", "binn", "results"),
+                         ("results/shap", "binn", "shap"), ("results/svm", "svm", "results")]
+STAMP = re.compile(r"(?<!\d)(\d{6}_\d{4})(?!\d)")  # "%y%m%d_%H%M", as the notebooks use
 
 
 def plan(old_data: Path, old_pathways: Path | None, new_root: Path, dataset: str,
@@ -195,6 +208,57 @@ def write_run_json(run_dir: Path, sources: list[str]) -> None:
     }, indent=2), encoding="utf-8")
 
 
+def plan_trainings(dataset_dir: Path, tag: str = "migrated") -> tuple[list[tuple[Path, Path]],
+                                                                       list[Path]]:
+    """Group model files saved directly in a run into training folders, by the time
+    stamp in their names. Returns the moves and the files that have no time stamp."""
+    moves, unstamped = [], []
+    for run_json in sorted(dataset_dir.glob(f"runs/*/*/*/{RUN_FILE}")):
+        run_dir = run_json.parent
+        for sub, model, dest in RUN_LEVEL_MODEL_FILES:
+            folder = run_dir / sub
+            if not folder.is_dir():
+                continue
+            for f in sorted(folder.iterdir()):
+                m = STAMP.search(f.name)
+                if not m:
+                    unstamped.append(f)
+                    continue
+                training_id = f"{m.group(1)}00_{tag}" + ("" if model == "binn" else f"_{model}")
+                moves.append((f, run_dir / "trainings" / training_id / dest / f.name))
+    return moves, unstamped
+
+
+def migrated_trainings(moves: list[tuple[Path, Path]]) -> set[Path]:
+    """Training folders that the moves create."""
+    return {Path(*d.parts[:d.parts.index("trainings") + 2])
+            for _, d in moves if "trainings" in d.parts}
+
+
+def write_training_json(training_dir: Path, sources: list[str]) -> None:
+    f = training_dir / TRAINING_FILE
+    if f.exists():
+        return
+    training_id = training_dir.name
+    run_dir = training_dir.parent.parent
+    model = "svm" if training_id.endswith("_svm") else "binn"
+    started = datetime.strptime(training_id[:13], "%y%m%d_%H%M%S").astimezone()
+    f.write_text(json.dumps({
+        "training_id": training_id,
+        "model": model,
+        "run": f"{run_dir.parent.parent.name}/{run_dir.parent.name}/{run_dir.name}",
+        "note": "migrated",
+        "migration_note": "model files saved directly in the run, grouped by the time "
+                          "stamp in their names; settings and code version unknown",
+        "settings": {},
+        "created": {"time": started.isoformat(timespec="seconds"), "user": None, "git": None},
+        "finished": started.isoformat(timespec="seconds"),
+        "steps": [],
+        "notes": [],
+        "migrated_from": sources,
+    }, indent=2), encoding="utf-8")
+
+
 def expand(src: Path, dst: Path) -> list[tuple[Path, Path]]:
     """Turn one planned move into concrete renames, merging into existing folders.
     Returns pairs whose destination does not exist yet, plus (src, None) for conflicts."""
@@ -230,6 +294,8 @@ def main() -> None:
         sys.exit(f"--old-data {args.old_data} is not a directory")
 
     planned = plan(args.old_data, pathways, args.new_root, args.dataset, args.tag)
+    training_moves, unstamped = plan_trainings(args.new_root / "datasets" / args.dataset, args.tag)
+    planned += training_moves
 
     log_lines, conflicts, done = [], [], 0
     for src, dst in planned:
@@ -258,14 +324,20 @@ def main() -> None:
     leftovers = sorted(str(f) for d in old_dirs if d.is_dir() for f in d.rglob("*") if f.is_file())
 
     runs = sorted(migrated_runs(planned))
+    trainings = sorted(migrated_trainings(training_moves))
     if not args.apply:
-        print(f"\nDry run: {len(planned)} planned moves into {len(runs)} runs. "
-              "Nothing changed. Re-run with --apply.")
+        print(f"\nDry run: {len(planned)} planned moves into {len(runs)} runs "
+              f"and {len(trainings)} trainings. Nothing changed. Re-run with --apply.")
+        _report_unstamped(unstamped)
         return
 
     for run_dir in runs:  # record the migrated runs so find_run() and `python -m bbtx` see them
-        sources = sorted({str(s) for s, d in planned if d.is_relative_to(run_dir)})
+        sources = sorted({str(s) for s, d in planned if d.is_relative_to(run_dir)
+                          and not d.is_relative_to(run_dir / "trainings")})
         write_run_json(run_dir, sources)
+    for training_dir in trainings:
+        sources = sorted({str(s) for s, d in training_moves if d.is_relative_to(training_dir)})
+        write_training_json(training_dir, sources)
 
     if log_lines:
         log = args.new_root / f"migration_log_{datetime.now():%y%m%d_%H%M%S}.tsv"
@@ -277,7 +349,15 @@ def main() -> None:
     if leftovers:
         print(f"\n{len(leftovers)} files left in the old folders (not part of the known layout):")
         print("  " + "\n  ".join(leftovers[:50]) + ("\n  ..." if len(leftovers) > 50 else ""))
+    _report_unstamped(unstamped)
     print("\nEmpty old folders were left in place; remove them when you're happy.")
+
+
+def _report_unstamped(unstamped: list[Path]) -> None:
+    if unstamped:
+        print(f"\n{len(unstamped)} model files in run folders have no time stamp in their "
+              "name, so they stay where they are:")
+        print("  " + "\n  ".join(map(str, unstamped[:50])) + ("\n  ..." if len(unstamped) > 50 else ""))
 
 
 if __name__ == "__main__":

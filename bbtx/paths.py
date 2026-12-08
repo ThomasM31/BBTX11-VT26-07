@@ -12,32 +12,57 @@ and ``run.masks`` is ``.../masks``. The full layout under the data root:
           expr_counts/ filter_genes/ hvg_lists/ hvg_common/
         figures/                         figures that span several runs
         legacy/                          old outputs not tied to a run (from migrate_layout)
-        runs/<variant>/<params>/<run_id>/   EVERYTHING one preprocessing run produces
-          run.json                       who/when/which commit, settings, later steps
+        runs/<variant>/<params>/<run_id>/       one preprocessing run
+          run.json                       who/when/which commit, settings, note, later steps
           provenance/                    uncommitted code changes (git diff) per step
           stratified/                    AD+NCI / MCIP split, train/test subject lists
           processed/                     final preprocessed data
           masks/                         BINN mask matrices
-          models/binn/                   weights, tensors, hyperparameters, history
-          results/binn/ results/svm/ results/shap/
-          figures/
+          figures/                       e.g. UMAPs
+          trainings/<training_id>/       one model training (BINN, SVM) on this run's data
+            training.json                who/when/which commit, settings, note, results
+            provenance/
+            models/                      weights, hyperparameters, history
+            results/                     test results, reports, plots
+            shap/                        SHAP values computed for this model
+            figures/
 
 ``variant`` is the preprocessing pipeline (full_pipeline, danish, hvg_non_pseudo,
-pseudo_non_hvg, ...), ``params`` the settings string, e.g. "mg_200_mc_200_mhvg1000",
-and ``run_id`` is "<YYMMDD_HHMMSS>_<user>" - a new one every time preprocessing runs,
-so nothing is ever overwritten, even when two people run the same settings.
+pseudo_non_hvg, ...) and ``params`` the settings string, e.g. "mg_200_mc_200_mhvg1000".
+``run_id`` and ``training_id`` are "<YYMMDD_HHMMSS>_<user>": a new one every time
+preprocessing or training starts, so nothing is ever overwritten, even when two
+people run the same settings at the same time. A training can also get a label,
+"<YYMMDD_HHMMSS>_<user>_<label>", to make it easier to find.
 
 Typical use::
 
     # preprocessing: start a new run
-    run = project.new_run("full_pipeline", "mg_200_mc_200_mhvg1000", settings={...})
+    run = project.new_run("full_pipeline", "mg_200_mc_200_mhvg1000", settings={...}, note="...")
     ...write to run.processed...
     run.finish()
 
-    # later steps: use the latest finished run (or pass run_id=... to pick one)
+    # steps on a run: use the latest finished run (or pass run_id=... to pick one)
     run = project.find_run("full_pipeline", "mg_200_mc_200_mhvg1000")
-    run.log_step("masks", n_layers=4)
+    run.log_step("masks", note="...", n_layers=4)
     ...write to run.masks...
+
+    # training: a new training folder on that run
+    training = run.new_training("binn", settings={...}, note="...", label="lr1e-3")
+    ...write to training.models / training.results...
+    training.log_step("result", cell_type="exc1", test_auc=0.71)
+    training.finish()
+
+    # record errors: anything raised in the block is saved under "failures"
+    # (error, traceback, code version) and then raised again
+    with training.recording():
+        ...train...
+
+    # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
+    training = run.find_training("binn")
+    training.log_step("shap", note="...")
+
+    # a note added afterwards (also: python -m bbtx --run ... --note "...")
+    training.add_note("diverged after epoch 200, don't use")
 
 Input folders (raw, metadata, reactome) are never created automatically.
 Output folders are created the first time you access them. To see what exists::
@@ -50,8 +75,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
+import traceback
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 from bbtx import provenance
 from bbtx.locations import current_user, resolve_root
@@ -59,6 +89,8 @@ from bbtx.locations import current_user, resolve_root
 DEFAULT_DATASET = "rosmap"
 DEFAULT_PARAMS = "default"  # for variants without settings, e.g. danish
 RUN_FILE = "run.json"
+TRAINING_FILE = "training.json"
+MAX_TRACEBACK_CHARS = 20_000  # keep run.json / training.json small
 
 
 def _out(path: Path) -> Path:
@@ -71,6 +103,154 @@ def _write_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
     os.replace(tmp, path)  # atomic: readers never see a half-written file
+
+
+def _stamp() -> str:
+    return provenance.now().strftime("%y%m%d_%H%M%S")
+
+
+def _clean_label(label: str | None) -> str:
+    """A label made safe for a folder name: letters, digits, ``_`` and ``-``; any other
+    characters (spaces, dots, slashes...) become ``-``. "lr 1e-3/drop.5" -> "lr-1e-3-drop-5"."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", label or "").strip("-_")
+
+
+def _new_folder(base: Path, label: str | None = None) -> str:
+    """Create ``base/<YYMMDD_HHMMSS>_<user>[_<label>]`` and return its name. The folder is
+    created exclusively, so two processes starting in the same second get different ids."""
+    user = re.sub(r"[^A-Za-z0-9_-]", "", current_user()) or "user"
+    label = _clean_label(label)
+    stamp = _stamp()
+    base.mkdir(parents=True, exist_ok=True)
+    for n in range(100):
+        name = f"{stamp}_{user}" + (f"_{label}" if label else "") + (f"_{n}" if n else "")
+        try:
+            (base / name).mkdir()
+            return name
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"could not create a new folder in {base}")
+
+
+def _context(folder: Path, label: str) -> dict:
+    """When, who, which code - plus the uncommitted changes, saved in ``folder/provenance``."""
+    ctx = provenance.context()
+    diff = provenance.save_uncommitted_diff(folder / "provenance" / f"{_stamp()}_{label}.diff")
+    return {**ctx, "uncommitted_diff": diff and diff.name}
+
+
+class _Record:
+    """A folder with a JSON record (``run.json``, ``training.json``): steps, notes, finished."""
+
+    JSON_NAME: ClassVar[str]
+
+    @property
+    def dir(self) -> Path:
+        raise NotImplementedError
+
+    @property
+    def info(self) -> dict:
+        """Contents of the JSON record."""
+        f = self.dir / self.JSON_NAME
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+
+    def _save(self, info: dict) -> None:
+        _write_json(self.dir / self.JSON_NAME, info)
+
+    @property
+    def finished(self) -> bool:
+        return bool(self.info.get("finished"))
+
+    def log_step(self, step: str, *, note: str | None = None, **details) -> None:
+        """Record that a step (e.g. "masks", "shap") ran: when, by whom, with which commit
+        and uncommitted changes, an optional ``note``, plus any ``details``."""
+        entry = {"step": step, "note": note or None, **_context(self.dir, step),
+                 "details": details}
+        info = self.info
+        info.setdefault("steps", []).append(entry)
+        self._save(info)
+
+    def add_note(self, text: str, step: int | None = None) -> None:
+        """Add a dated note afterwards, e.g. "diverged, don't use". ``step`` is the
+        step's number as ``python -m bbtx`` shows it (1 = first); None = the whole record."""
+        entry = {"time": provenance.now().isoformat(timespec="seconds"),
+                 "user": current_user(), "text": text}
+        info = self.info
+        if step is None:
+            info.setdefault("notes", []).append(entry)
+        else:
+            steps = info.get("steps", [])
+            if not 1 <= step <= len(steps):
+                raise IndexError(f"step {step} does not exist; there are {len(steps)} steps")
+            steps[step - 1].setdefault("notes", []).append(entry)
+        self._save(info)
+
+    def finish(self) -> None:
+        """Mark as complete; ``find_run`` / ``find_training`` only pick finished ones.
+
+        Failures recorded earlier (``fail``, ``recording``) are kept as history."""
+        info = self.info
+        info["finished"] = provenance.now().isoformat(timespec="seconds")
+        self._save(info)
+
+    @property
+    def failures(self) -> list[dict]:
+        """Errors recorded by ``fail`` / ``recording``, oldest first."""
+        return self.info.get("failures") or []
+
+    def fail(self, exc: BaseException, *, note: str | None = None) -> None:
+        """Record that the work stopped with ``exc``: when, by whom, with which code,
+        the error and its traceback. Added to the ``failures`` list, so a record that is
+        resumed and fails again keeps every failure. Does not change ``finished``."""
+        tb = "".join(traceback.format_exception(exc))
+        if len(tb) > MAX_TRACEBACK_CHARS:
+            tb = "[... start truncated by bbtx ...]\n" + tb[-MAX_TRACEBACK_CHARS:]
+        error = type(exc).__name__ + (f": {exc}" if str(exc) else "")
+        entry = {"error": error, "note": note or None,
+                 **_context(self.dir, "failed"), "traceback": tb}
+        info = self.info
+        info.setdefault("failures", []).append(entry)
+        self._save(info)
+
+    @contextmanager
+    def recording(self, note: str | None = None) -> Generator[_Record, None, None]:
+        """Record any error raised inside the block with ``fail``, then re-raise it::
+
+            with training.recording():
+                ...train...
+            training.finish()
+
+        Also records the notebook's stop button (KeyboardInterrupt). Cannot see the
+        process being killed (out of memory, killed job, crash): those records just stay
+        unfinished. Does not call ``finish`` itself."""
+        try:
+            yield self
+        except BaseException as exc:
+            try:
+                self.fail(exc, note=note)
+            except Exception as record_error:  # never hide the original error
+                print(f"bbtx: could not record the failure in {self.dir}: {record_error!r}",
+                      file=sys.stderr)
+            raise
+
+    def _summary_fields(self) -> tuple[str, str, str, str, str]:
+        info = self.info
+        git = (info.get("created") or {}).get("git") or {}
+        commit = (git.get("commit") or "")[:8] or "no-git"
+        if git.get("dirty"):
+            commit += "+changes"
+        if info.get("finished"):
+            state = "finished"
+        elif info.get("failures"):
+            state = "FAILED"
+        else:
+            state = "UNFINISHED"
+        steps = ",".join(s["step"] for s in info.get("steps", []))
+        return state, commit, git.get("branch", ""), steps, info.get("note") or ""
+
+
+def _sort_key(rec: _Record, name: str) -> tuple[str, str]:
+    return ((rec.info.get("created") or {}).get("time") or "", name)
 
 
 @dataclass(frozen=True)
@@ -100,33 +280,19 @@ class Project:
         any uncommitted code changes are recorded automatically.
         """
         params = params or DEFAULT_PARAMS
-        ctx = provenance.context()
-        user = re.sub(r"[^A-Za-z0-9_-]", "", current_user()) or "user"
-        stamp = provenance.now().strftime("%y%m%d_%H%M%S")
-        base = self.dir / "runs" / variant / params
-        base.mkdir(parents=True, exist_ok=True)
-        for n in range(100):  # same user, same second: add a counter
-            run_id = f"{stamp}_{user}" + (f"_{n}" if n else "")
-            try:
-                (base / run_id).mkdir()
-                break
-            except FileExistsError:
-                continue
-        else:
-            raise RuntimeError(f"could not create a new run folder in {base}")
-
+        run_id = _new_folder(self.dir / "runs" / variant / params)
         run = Run(self, variant, params, run_id)
-        diff = provenance.save_uncommitted_diff(run.dir / "provenance" / f"{stamp}_create.diff")
-        _write_json(run.dir / RUN_FILE, {
+        run._save({
             "run_id": run_id,
             "dataset": self.dataset,
             "variant": variant,
             "params": params,
-            "note": note,
+            "note": note or None,
             "settings": settings or {},
-            "created": {**ctx, "uncommitted_diff": diff and diff.name},
+            "created": _context(run.dir, "create"),
             "finished": None,
             "steps": [],
+            "notes": [],
         })
         return run
 
@@ -135,7 +301,7 @@ class Project:
         base = self.dir / "runs"
         found = [Run(self, f.parent.parent.parent.name, f.parent.parent.name, f.parent.name)
                  for f in base.glob(f"{variant or '*'}/{params or '*'}/*/{RUN_FILE}")]
-        return sorted(found, key=lambda r: (r.info.get("created", {}).get("time") or "", r.run_id))
+        return sorted(found, key=lambda r: _sort_key(r, r.run_id))
 
     def find_run(self, variant: str, params: str = DEFAULT_PARAMS,
                  run_id: str | None = None, *, finished_only: bool = True) -> Run:
@@ -147,7 +313,7 @@ class Project:
                 raise FileNotFoundError(f"No run {run_id!r} in {run.dir.parent}")
             return run
         candidates = self.runs(variant, params)
-        finished = [r for r in candidates if r.info.get("finished")]
+        finished = [r for r in candidates if r.finished]
         if finished_only and finished:
             return finished[-1]
         if not finished_only and candidates:
@@ -215,11 +381,13 @@ class Project:
 
 
 @dataclass(frozen=True)
-class Run:
-    """Everything one preprocessing run produces, plus the steps that use it.
+class Run(_Record):
+    """Everything one preprocessing run produces, plus the steps and trainings that use it.
 
     Get one from ``Project.new_run`` (preprocessing) or ``Project.find_run`` (later steps).
     """
+
+    JSON_NAME: ClassVar[str] = RUN_FILE
 
     project: Project
     variant: str
@@ -230,29 +398,62 @@ class Run:
     def dir(self) -> Path:
         return self.project.dir / "runs" / self.variant / self.params / self.run_id
 
-    @property
-    def info(self) -> dict:
-        """Contents of ``run.json``."""
-        f = self.dir / RUN_FILE
-        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    # --- trainings --------------------------------------------------------------
+    def new_training(self, model: str, *, settings: dict | None = None,
+                     note: str | None = None, label: str | None = None) -> Training:
+        """Start a new training on this run's data: a fresh, timestamped folder plus
+        ``training.json``. ``model``: e.g. "binn" or "svm". ``settings``: epochs,
+        learning rate, cell types... ``note``: what is different about this training.
+        ``label``: a short tag added to the folder name to find it easily, e.g.
+        "lr1e-3" gives ``<YYMMDD_HHMMSS>_<user>_lr1e-3``. Characters other than letters,
+        digits, ``_`` and ``-`` become ``-``."""
+        training_id = _new_folder(self.dir / "trainings", label)
+        training = Training(self, training_id)
+        training._save({
+            "training_id": training_id,
+            "model": model,
+            "label": _clean_label(label) or None,
+            "run": f"{self.variant}/{self.params}/{self.run_id}",
+            "note": note or None,
+            "settings": settings or {},
+            "created": _context(training.dir, "create"),
+            "finished": None,
+            "steps": [],
+            "notes": [],
+        })
+        return training
 
-    def log_step(self, step: str, **details) -> None:
-        """Record that a step (e.g. "masks", "binn_training") ran on this run:
-        when, by whom, with which commit and uncommitted changes, plus ``details``."""
-        ctx = provenance.context()
-        stamp = provenance.now().strftime("%y%m%d_%H%M%S")
-        diff = provenance.save_uncommitted_diff(self.dir / "provenance" / f"{stamp}_{step}.diff")
-        info = self.info
-        info.setdefault("steps", []).append(
-            {"step": step, **ctx, "uncommitted_diff": diff and diff.name, "details": details})
-        _write_json(self.dir / RUN_FILE, info)
+    def trainings(self, model: str | None = None) -> list[Training]:
+        """All trainings on this run (optionally of one model), oldest first."""
+        found = [Training(self, f.parent.name)
+                 for f in (self.dir / "trainings").glob(f"*/{TRAINING_FILE}")]
+        if model:
+            found = [t for t in found if t.model == model]
+        return sorted(found, key=lambda t: _sort_key(t, t.training_id))
 
-    def finish(self) -> None:
-        """Mark the preprocessing as complete; only finished runs are picked by find_run."""
-        info = self.info
-        info["finished"] = provenance.now().isoformat(timespec="seconds")
-        _write_json(self.dir / RUN_FILE, info)
+    def find_training(self, model: str | None = "binn", training_id: str | None = None, *,
+                      finished_only: bool = True) -> Training:
+        """A specific training (``training_id``), or else the latest finished one of
+        ``model`` (None = any model)."""
+        if training_id:
+            training = Training(self, training_id)
+            if not (training.dir / TRAINING_FILE).exists():
+                raise FileNotFoundError(f"No training {training_id!r} in {training.dir.parent}")
+            return training
+        candidates = self.trainings(model)
+        finished = [t for t in candidates if t.finished]
+        if finished_only and finished:
+            return finished[-1]
+        if not finished_only and candidates:
+            return candidates[-1]
+        unfinished = ", ".join(t.training_id for t in candidates) or "none"
+        raise FileNotFoundError(
+            f"No finished {model or ''} training in {self.dir / 'trainings'} "
+            f"(unfinished: {unfinished}). Call training.finish() at the end of the "
+            f"training, or pass training_id=... explicitly."
+        )
 
+    # --- outputs ------------------------------------------------------------------
     @property
     def stratified(self) -> Path:
         return _out(self.dir / "stratified")
@@ -266,46 +467,73 @@ class Run:
         return _out(self.dir / "masks")
 
     @property
-    def binn_models(self) -> Path:
-        return _out(self.dir / "models" / "binn")
+    def figures(self) -> Path:
+        return _out(self.dir / "figures")
+
+    def summary(self) -> str:
+        """One line: id, state, commit, branch, steps, number of trainings, note."""
+        state, commit, branch, steps, note = self._summary_fields()
+        n = len(self.trainings())
+        trainings = f"{n} training{'s' * (n != 1)}" if n else ""
+        return (f"{self.variant}/{self.params}/{self.run_id}  {state:<10} {commit:<16} "
+                f"{branch:<20} {steps:<20} {trainings:<12} {note}").rstrip()
+
+    def __str__(self) -> str:
+        d = self.dir
+        rows = [("run", d), ("run.json", d / RUN_FILE), ("stratified", d / "stratified"),
+                ("processed", d / "processed"), ("masks", d / "masks"),
+                ("figures", d / "figures"), ("trainings", d / "trainings")]
+        return _table(f"Run({self.variant!r}, {self.params!r}, {self.run_id!r})", rows)
+
+
+@dataclass(frozen=True)
+class Training(_Record):
+    """One model training on a run's data, and the steps that use it (e.g. SHAP).
+
+    Get one from ``Run.new_training`` (training) or ``Run.find_training`` (later steps).
+    """
+
+    JSON_NAME: ClassVar[str] = TRAINING_FILE
+
+    run: Run
+    training_id: str
 
     @property
-    def binn_results(self) -> Path:
-        return _out(self.dir / "results" / "binn")
+    def dir(self) -> Path:
+        return self.run.dir / "trainings" / self.training_id
 
     @property
-    def svm_results(self) -> Path:
-        return _out(self.dir / "results" / "svm")
+    def model(self) -> str:
+        return self.info.get("model", "")
 
     @property
-    def shap_results(self) -> Path:
-        return _out(self.dir / "results" / "shap")
+    def models(self) -> Path:
+        return _out(self.dir / "models")
+
+    @property
+    def results(self) -> Path:
+        return _out(self.dir / "results")
+
+    @property
+    def shap(self) -> Path:
+        return _out(self.dir / "shap")
 
     @property
     def figures(self) -> Path:
         return _out(self.dir / "figures")
 
     def summary(self) -> str:
-        """One line: id, who, commit, state, note."""
-        info = self.info
-        git = (info.get("created") or {}).get("git") or {}
-        commit = (git.get("commit") or "")[:8] or "no-git"
-        if git.get("dirty"):
-            commit += "+changes"
-        state = "finished" if info.get("finished") else "UNFINISHED"
-        steps = ",".join(s["step"] for s in info.get("steps", []))
-        note = info.get("note") or ""
-        return (f"{self.variant}/{self.params}/{self.run_id}  {state:<10} {commit:<16} "
-                f"{git.get('branch', ''):<20} {steps:<24} {note}").rstrip()
+        """One line: id, model, state, commit, branch, steps, note."""
+        state, commit, branch, steps, note = self._summary_fields()
+        return (f"{self.training_id}  {self.model:<5} {state:<10} {commit:<16} "
+                f"{branch:<20} {steps:<20} {note}").rstrip()
 
     def __str__(self) -> str:
         d = self.dir
-        rows = [("run", d), ("run.json", d / RUN_FILE), ("stratified", d / "stratified"),
-                ("processed", d / "processed"), ("masks", d / "masks"),
-                ("binn_models", d / "models" / "binn"), ("binn_results", d / "results" / "binn"),
-                ("svm_results", d / "results" / "svm"), ("shap_results", d / "results" / "shap"),
-                ("figures", d / "figures")]
-        return _table(f"Run({self.variant!r}, {self.params!r}, {self.run_id!r})", rows)
+        rows = [("training", d), ("training.json", d / TRAINING_FILE), ("models", d / "models"),
+                ("results", d / "results"), ("shap", d / "shap"), ("figures", d / "figures")]
+        return _table(f"Training({self.training_id!r}, model={self.model!r}) "
+                      f"on {self.run.variant}/{self.run.params}/{self.run.run_id}", rows)
 
 
 def _table(title: str, rows: list[tuple[str, Path]]) -> str:

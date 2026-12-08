@@ -54,13 +54,17 @@ Everything lives under the data root, laid out the same way on every machine:
     figures/                        figures spanning several runs
     legacy/                         old outputs that couldn't be tied to one run
     runs/<variant>/<params>/<run_id>/
-      run.json                      who, when, which commit, settings, later steps
+      run.json                      who, when, which commit, settings, note, later steps
       provenance/                   uncommitted code changes (git diff) per step
-      stratified/ processed/ masks/ models/binn/ results/{binn,svm,shap}/ figures/
+      stratified/ processed/ masks/ figures/
+      trainings/<training_id>/      one model training (BINN, SVM) on this run's data
+        training.json               who, when, which commit, settings, note, results
+        provenance/
+        models/ results/ shap/ figures/
 ```
 - **variant:** the preprocessing pipeline, e.g. `full_pipeline`, `danish` or `hvg_non_pseudo`.
 - **params:** the settings string, e.g. `mg_200_mc_200_mhvg1000`.
-- **run_id:** `<YYMMDD_HHMMSS>_<user>`, e.g. `261202_153000_isabell`.
+- **run_id** and **training_id:** `<YYMMDD_HHMMSS>_<user>`, e.g. `261202_153000_isabell`.
 
 More details are at the top of [bbtx/paths.py](bbtx/paths.py).
 
@@ -72,15 +76,100 @@ two people at once. In [pipeline_full.ipynb](preprocessing/pipeline_full.ipynb):
 - **Last cell, `run.finish()`:** marks the run as finished. Only finished runs are
   picked up by the later steps, so a half-done run is never used by mistake.
 
-**Later steps build on a run.** Masks, BINN, SHAP, SVM and plots work on an existing
+**Later steps build on a run.** Masks, trainings and plots work on an existing
 preprocessing run:
 - **Which run:** they use the latest *finished* run with the given variant and
   params. To pick a specific one, set `RUN_ID = "261202_153000_isabell"` in the
   notebook or script.
-- **Where outputs go:** into that run's folder.
-- **What is recorded:** a step entry in its `run.json`.
+- **Steps such as masks and UMAPs** write into the run's folder and add a step
+  entry, with an optional note, to its `run.json`. In
+  [maskcreator.ipynb](pathways/maskcreator.ipynb), set `NOTE`.
 
-**`run.json` records** the settings and note, the date and time, the user and
+### Trainings
+**Every training gets its own folder** inside the run it trains on:
+`trainings/<YYMMDD_HHMMSS>_<user>/`. Training several models on the same
+preprocessed data and masks never mixes or overwrites their files. In
+[binn_pipeline.ipynb](binn/binn_pipeline.ipynb):
+- **`NOTE`:** what is different about this training, e.g. `"dropout 0.5"`.
+- **`training.json`** records the settings (epochs, learning rate, cell types...),
+  the note, the date, the user and the code version, like `run.json` does.
+- **Results:** each cell type's test and CV scores are added as a `result` step.
+- **`training.finish()`** at the end marks the training as finished. Later steps,
+  such as SHAP, use the latest finished training unless given a training id.
+
+### Failed runs and trainings
+A run or training that stops before `finish()` stays unfinished, so later steps
+never use it. To also record *why* it stopped, put the work inside
+`with run.recording():` or `with training.recording():`:
+- **An error, or the stop button,** inside the block is added to the record's
+  `failures` list: the time, the user, the error, its traceback and the code
+  version (uncommitted changes go to `provenance/`). The error is then raised as
+  usual, so the notebook still stops and shows it.
+- **A block only covers one notebook cell.** Wrap the long cells, e.g. the training
+  loop.
+- **A killed process is not recorded**, e.g. when the kernel runs out of memory or
+  a job is cancelled. The record just stays UNFINISHED.
+- **If the work is resumed and finished later,** `finish()` marks it finished and
+  the earlier failures are kept as history.
+- **`training.fail(exc, note=...)`** records a caught error by hand, e.g. one
+  cell type that failed while the loop goes on.
+
+### Resuming a failed or stopped run or training
+There is no automatic resume. Re-running a notebook from the top always starts a
+**new** run or training, because `new_run` / `new_training` create a fresh folder.
+The stopped one is left as it is: FAILED or UNFINISHED, and skipped by later steps.
+There are two ways to carry on.
+
+**1. Start again (simplest, and the only option for preprocessing).** Fix the problem
+and re-run the whole notebook. Then add a note to the stopped one, so others know
+it was replaced:
+```
+python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 OLD_RUN_ID --note "failed: out of memory, redone as NEW_RUN_ID"
+python -m bbtx --run ... RUN_ID --training OLD_TRAINING_ID --note "stopped at Mic_combined, redone as NEW_TRAINING_ID"
+```
+You may delete the old folder if you're sure nothing in it is needed.
+
+**2. Continue the same training (BINN, to skip cell types that are already done).**
+Each finished cell type has a result step in `training.json`, and its files are in
+the training folder. To run only the missing ones in the same folder, change the
+training cell of the notebook before running it:
+```python
+# instead of training = run.new_training(...):
+training = run.find_training(training_id="261202_153000_isabell")  # the stopped one
+now = training.info["settings"]["started_as"]   # same time stamp, so file names match
+done = {s["details"]["cell_type"] for s in training.info["steps"]
+        if s["step"].endswith("result")}
+cell_types = [c for c in cell_types if c not in done]
+
+with training.recording():
+    ...the loop as before...
+training.finish()
+```
+- **A cell type that stopped partway is started over** from epoch 0, since only
+  the best model so far is saved, not the full training state.
+- **Hyperparameters** already saved for a cell type are reused if
+  `TUNE_HYPERPARAMETERS = False`.
+- **Use the same code and settings** as the stopped training. Otherwise its cell
+  types are no longer comparable. If they differ, start a new training (option 1).
+- **`summary.csv` only lists the cell types run in this go.** The earlier ones are
+  in `training.json` and their own result files.
+- **`finish()`** then marks the training finished. Its failures stay listed as
+  history.
+
+### Notes
+Runs, trainings and their steps can each have a note:
+- **When starting:** `NOTE` in the notebooks, or `note=` in code.
+- **Afterwards,** e.g. "diverged after epoch 200, don't use":
+  ```
+  python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --note "use this one"
+  python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training TRAINING_ID --note "..."
+  python -m bbtx --run ... RUN_ID --training TRAINING_ID --step 2 --note "..."
+  ```
+  `--step` puts the note on one step, numbered as `python -m bbtx` shows them. The
+  run id, and the training id with `--training`, must be given explicitly. Each
+  note is saved with its date and author.
+
+**`run.json` and `training.json` record** the settings and note, the date and time, the user and
 machine, and the git commit and branch, with whether there were uncommitted
 changes. Those changes are saved as a diff in `provenance/`. For notebooks, only
 code and text cells are compared; outputs are ignored, so simply re-running a
@@ -104,8 +193,29 @@ run.finish()
 
 # later steps: the latest finished run (or pass a run id as the third argument)
 run = project.find_run("full_pipeline", "mg_200_mc_200_mhvg1000")
-run.log_step("masks", n_layers=4)
-... read run.processed, write run.masks / run.binn_models / run.binn_results ...
+run.log_step("masks", note="optional", n_layers=4)
+... read run.processed, write run.masks ...
+
+# training: a new training folder on that run
+# label (optional) is added to the folder name: <YYMMDD_HHMMSS>_<user>_lr1e-3
+training = run.new_training("binn", settings={...}, note="what is different this time",
+                            label="lr1e-3")
+... write training.models / training.results ...
+training.log_step("result", cell_type="exc1", test_auc=0.71)
+training.finish()
+
+# record errors: an error raised in the block is saved in training.json, then raised again
+with training.recording():
+    ... train ...
+training.finish()
+
+# steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
+training = run.find_training("binn")
+training.log_step("shap", note="optional")
+... read training.models, write training.shap ...
+
+# a note added afterwards
+training.add_note("diverged after epoch 200, don't use")
 
 # the generalisability cohort
 gen = Project.at(dataset="gse157827")
@@ -119,11 +229,16 @@ python -m bbtx                                   # folders + all runs, oldest fi
 python -m bbtx --variant full_pipeline           # runs of one pipeline only
 python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000            # latest run
 python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID     # one run
+python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training              # latest training
+python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training TRAINING_ID  # one training
 ```
-- **The run list** shows each run's id, status (finished or UNFINISHED), commit,
-  branch, steps and note. A `+changes` after the commit means it ran with
-  uncommitted code.
-- **`--run`** shows one run's folders and its full `run.json`.
+- **The run list** shows each run's id, status (finished, FAILED or UNFINISHED), commit,
+  branch, steps, number of trainings and note. A `+changes` after the commit means
+  it ran with uncommitted code.
+- **`--run`** shows one run's folders, settings, notes and numbered steps, and
+  lists its trainings.
+- **`--training`** shows the same for one training.
+- **`--json`** prints the raw `run.json` or `training.json` instead.
 
 All commands accept `--location` and `--dataset`.
 
@@ -143,6 +258,12 @@ Data from before `bbtx` (`processed_data/completed/...`, `PathwayData/...`,
   e.g. old `results/`, unkeyed split files, and SHAP figures.
 - **Runs already in the new layout without a run id** are upgraded the same way, so
   the command is safe to run again.
+- **Model files saved directly in a run** (`models/binn/`, `results/binn/`,
+  `results/shap/`, `results/svm/`, from before training folders existed) are grouped
+  into `trainings/<YYMMDD_HHMM>00_migrated/` by the time stamp in their file names.
+  SHAP files go with the BINN training of the same time stamp. Files without a time
+  stamp stay where they are and are listed. If a run gets its run id in the same
+  go, run the command once more to group its model files.
 
 Steps:
 1. Make sure nobody is running jobs on the data, and that nothing still uses the
