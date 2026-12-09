@@ -7,7 +7,7 @@ from sklearn.model_selection import StratifiedKFold
 
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
-sys.path += [str(ROOT), str(ROOT / 'preprocessing'), str(ROOT / 'Pathways')]
+sys.path += [str(ROOT), str(ROOT / 'preprocessing'), str(ROOT / 'pathways')]
 
 import preprocess as pre
 from MaskCreator import PathwayNetwork
