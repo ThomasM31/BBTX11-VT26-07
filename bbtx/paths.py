@@ -57,6 +57,11 @@ Typical use::
     with training.recording():
         ...train...
 
+    # start a new training, or continue an unfinished one with the same settings:
+    # resume=None starts a new one, resume="<training_id>" continues that one
+    training = run.start_training("binn", resume=None, settings={...}, note="...")
+    done = training.results_by("cell_type")   # cell type -> its logged result
+
     # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
     training = run.find_training("binn")
     training.log_step("shap", note="...")
@@ -91,6 +96,8 @@ DEFAULT_PARAMS = "default"  # for variants without settings, e.g. danish
 RUN_FILE = "run.json"
 TRAINING_FILE = "training.json"
 MAX_TRACEBACK_CHARS = 20_000  # keep run.json / training.json small
+# settings that may differ when a training is resumed (Run.start_training)
+RESUME_IGNORED_SETTINGS = frozenset({"started_as"})
 
 
 def _out(path: Path) -> Path:
@@ -103,6 +110,20 @@ def _write_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
     os.replace(tmp, path)  # atomic: readers never see a half-written file
+
+
+def _as_recorded(value):
+    """``value`` as it reads back from a JSON record: tuples become lists, numpy
+    numbers and other objects are compared via what ``_write_json`` stores."""
+    return json.loads(json.dumps(value, default=str))
+
+
+def _settings_diff(recorded: dict, new: dict) -> dict[str, tuple]:
+    """Settings that differ, as ``{key: (recorded, new)}``; missing values are None."""
+    new = _as_recorded(new)
+    keys = (recorded.keys() | new.keys()) - RESUME_IGNORED_SETTINGS
+    return {k: (recorded.get(k), new.get(k)) for k in sorted(keys)
+            if recorded.get(k) != new.get(k)}
 
 
 def _stamp() -> str:
@@ -423,6 +444,45 @@ class Run(_Record):
         })
         return training
 
+    def start_training(self, model: str, *, resume: str | None = None,
+                       settings: dict | None = None, note: str | None = None,
+                       label: str | None = None) -> Training:
+        """Start a new training, or continue an unfinished one, with the same call.
+
+        ``resume=None``: a new training, exactly like ``new_training``.
+        ``resume="<training_id>"``: that training, after checking that it is a
+        ``model`` training, not finished yet, and that ``settings`` are the ones it
+        was started with (keys in ``RESUME_IGNORED_SETTINGS``, such as the
+        ``started_as`` time stamp, are not compared). A mismatch raises
+        ``ValueError`` listing the differences, so a training never mixes cell types
+        trained with different settings. The resume is logged as a "resumed" step
+        with ``note``; ``label`` only applies to new trainings.
+
+        Use ``training.settings`` afterwards (e.g. ``started_as``) rather than the
+        notebook's own values, and ``training.results_by(...)`` to skip what is done.
+        """
+        if resume is None:
+            return self.new_training(model, settings=settings, note=note, label=label)
+        training = self.find_training(training_id=resume)
+        if training.model != model:
+            raise ValueError(f"training {resume} is a {training.model!r} training, "
+                             f"not {model!r}")
+        if training.finished:
+            raise ValueError(f"training {resume} is already finished "
+                             f"({training.info['finished']}); start a new one with "
+                             f"resume=None instead")
+        diff = _settings_diff(training.settings, settings or {})
+        if diff:
+            lines = "\n".join(f"  {k}: recorded {old!r}, now {new!r}"
+                              for k, (old, new) in diff.items())
+            raise ValueError(
+                f"settings differ from those training {resume} was started with:\n"
+                f"{lines}\nUse the recorded settings to resume it, or start a new "
+                f"training with resume=None.")
+        training.log_step("resumed", note=note,
+                          done=sorted(training.results_by()))
+        return training
+
     def trainings(self, model: str | None = None) -> list[Training]:
         """All trainings on this run (optionally of one model), oldest first."""
         found = [Training(self, f.parent.name)
@@ -505,6 +565,24 @@ class Training(_Record):
     @property
     def model(self) -> str:
         return self.info.get("model", "")
+
+    @property
+    def settings(self) -> dict:
+        """The settings recorded when the training was started."""
+        return self.info.get("settings") or {}
+
+    def results_by(self, key: str = "cell_type", step: str = "result") -> dict[str, dict]:
+        """Logged results, by ``key``: ``{"Mic_combined": {"test_auc": 0.71, ...}}``.
+
+        Takes every step whose name ends with ``step`` (so "result" also matches
+        e.g. "binn_nested_CV_result") and has ``key`` in its details. If a value was
+        logged twice, the latest wins. ``key`` itself is left out of each result."""
+        found = {}
+        for s in self.info.get("steps", []):
+            details = s.get("details") or {}
+            if s.get("step", "").endswith(step) and key in details:
+                found[details[key]] = {k: v for k, v in details.items() if k != key}
+        return found
 
     @property
     def models(self) -> Path:

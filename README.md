@@ -115,10 +115,9 @@ never use it. To also record *why* it stopped, put the work inside
   cell type that failed while the loop goes on.
 
 ### Resuming a failed or stopped run or training
-There is no automatic resume. Re-running a notebook from the top always starts a
-**new** run or training, because `new_run` / `new_training` create a fresh folder.
-The stopped one is left as it is: FAILED or UNFINISHED, and skipped by later steps.
-There are two ways to carry on.
+Re-running a notebook from the top starts a **new** run or training in a fresh
+folder. The stopped one is left as it is: FAILED or UNFINISHED, and skipped by
+later steps. There are two ways to carry on.
 
 **1. Start again (simplest, and the only option for preprocessing).** Fix the problem
 and re-run the whole notebook. Then add a note to the stopped one, so others know
@@ -131,28 +130,27 @@ You may delete the old folder if you're sure nothing in it is needed.
 
 **2. Continue the same training (BINN, to skip cell types that are already done).**
 Each finished cell type has a result step in `training.json`, and its files are in
-the training folder. To run only the missing ones in the same folder, change the
-training cell of the notebook before running it:
+the training folder. To run only the missing ones in the same folder, set the
+stopped training's id in the notebook and run it from the top, changing nothing else:
 ```python
-# instead of training = run.new_training(...):
-training = run.find_training(training_id="261202_153000_isabell")  # the stopped one
-now = training.info["settings"]["started_as"]   # same time stamp, so file names match
-done = {s["details"]["cell_type"] for s in training.info["steps"]
-        if s["step"].endswith("result")}
-cell_types = [c for c in cell_types if c not in done]
-
-with training.recording():
-    ...the loop as before...
-training.finish()
+RESUME_TRAINING_ID = "261202_153000_isabell"   # None = start a new training
 ```
-- **A cell type that stopped partway is started over** from epoch 0, since only
-  the best model so far is saved, not the full training state.
+`run.start_training(...)` then continues that training instead of creating a new one:
+- **The settings are checked.** They must be the ones the training was started
+  with, otherwise its cell types would no longer be comparable. If any differ,
+  it stops with a list of the differences; to change them, start a new training
+  (option 1). Only the time stamp `started_as` may differ.
+- **The original time stamp is reused** (`training.settings["started_as"]`), so
+  all file names in the training folder match.
+- **Cell types that already have a result are skipped.** A cell type that stopped
+  partway is started over from epoch 0, since only the best model so far is
+  saved, not the full training state.
 - **Hyperparameters** already saved for a cell type are reused if
   `TUNE_HYPERPARAMETERS = False`.
-- **Use the same code and settings** as the stopped training. Otherwise its cell
-  types are no longer comparable. If they differ, start a new training (option 1).
-- **`summary.csv` only lists the cell types run in this go.** The earlier ones are
-  in `training.json` and their own result files.
+- **`summary.csv` lists all cell types,** also those finished before the resume.
+- **The resume is logged** as a `resumed` step, with the cell types already done.
+  An unknown id, a training of another model or an already finished training is
+  refused.
 - **`finish()`** then marks the training finished. Its failures stay listed as
   history.
 
@@ -208,6 +206,10 @@ training.finish()
 with training.recording():
     ... train ...
 training.finish()
+
+# start a new training (resume=None) or continue an unfinished one with the same settings
+training = run.start_training("binn", resume=None, settings={...}, note="...")
+done = training.results_by("cell_type")     # {"Mic_combined": {"test_auc": 0.71, ...}}
 
 # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
 training = run.find_training("binn")
