@@ -22,11 +22,20 @@ gene_names = pd.concat([gene_names, fake_df], ignore_index=True)
 
 genes = gene_names.iloc[:, 0].tolist()
 
-# list of subjects
-metadata = pd.read_csv(project.metadata / "individual_metadata_deidentified.tsv", sep="\t")
-subject_ids = metadata.iloc[:, 0].dropna().unique().tolist()
+# SIZE SETTINGS (small enough for a laptop)
+# Subjects with fewer than min_cells_per_subject cells (30 in preprocessing) are dropped,
+# so CELLS_PER_SUBJECT should stay above that.
+N_SUBJECTS = 80                 # patients per file
+CELLS_PER_SUBJECT = (40, 80)    # min and max cells per patient
+LABEL_PROBS = {"AD": 0.4, "NCI": 0.4, "MCIP": 0.2}
 
-n_cells = 10000
+rng = np.random.default_rng(0)
+
+# list of subjects: a random subset of the real (deidentified) subject ids
+metadata = pd.read_csv(project.metadata / "individual_metadata_deidentified.tsv", sep="\t")
+all_subject_ids = metadata.iloc[:, 0].dropna().unique().tolist()
+subject_ids = rng.choice(all_subject_ids, size=min(N_SUBJECTS, len(all_subject_ids)), replace=False).tolist()
+
 n_genes = len(genes)
 
 # Updated metadata schema to include cognitive diagnosis, Braak stage, and CERAD score
@@ -42,31 +51,39 @@ obs_columns = [
     "ceradsc"
 ]
 
-# Pre-generate persistent metadata per subject ID
-subject_meta = {
-    s: {
-        "msex": np.random.choice([0, 1]),
-        "age_death": np.random.randint(65, 95),
-        "pmi": round(np.random.uniform(2.5, 12.0), 2),
-        "race": np.random.choice([1, 2]),
-        "Pathologic_diagnosis_of_AD": np.random.choice(["yes", "no"]),
-        "cogdx": np.random.choice([1, 2, 4]),
-        "braaksc": np.random.choice([0, 1, 2, 3, 4, 5, 6]),
-        "ceradsc": np.random.choice([1, 2, 3, 4])
+def meta_for_label(label):
+    """Subject metadata whose cogdx, braaksc and ceradsc give this label in
+    preprocess.create_new_labels, so that no subject ends up 'unknown'."""
+    if label == "AD":
+        cogdx, braaksc, ceradsc = 4, rng.integers(4, 7), rng.integers(1, 3)
+    elif label == "NCI":
+        cogdx, braaksc, ceradsc = 1, rng.integers(0, 4), rng.integers(3, 5)
+    else:  # MCIP
+        cogdx, braaksc, ceradsc = 2, rng.integers(4, 7), rng.integers(1, 3)
+    return {
+        "msex": rng.choice([0, 1]),
+        "age_death": rng.integers(65, 95),
+        "pmi": round(rng.uniform(2.5, 12.0), 2),
+        "race": rng.choice([1, 2]),
+        "Pathologic_diagnosis_of_AD": "yes" if label == "AD" else "no",
+        "cogdx": cogdx,
+        "braaksc": braaksc,
+        "ceradsc": ceradsc,
     }
-    for s in subject_ids
-}
 
-def create_sample_obs(prefix, subjects_pool):
-    selected_subjects = np.random.choice(subjects_pool, size=n_cells)
-    
-    data = []
-    for s in selected_subjects:
-        meta = subject_meta[s].copy()
-        meta["subject"] = s
-        data.append(meta)
-        
-    df = pd.DataFrame(data, index=[f"{prefix}_cell_{i}" for i in range(n_cells)])
+# Pre-generate persistent metadata per subject ID (same subjects and labels in both files)
+labels = rng.choice(list(LABEL_PROBS), size=len(subject_ids), p=list(LABEL_PROBS.values()))
+subject_meta = {s: meta_for_label(l) for s, l in zip(subject_ids, labels)}
+print(f"{len(subject_ids)} subjects:", pd.Series(labels).value_counts().to_dict())
+
+def create_sample_obs(prefix):
+    # each subject gets its own number of cells within CELLS_PER_SUBJECT
+    cell_counts = rng.integers(CELLS_PER_SUBJECT[0], CELLS_PER_SUBJECT[1], size=len(subject_ids), endpoint=True)
+    selected_subjects = np.repeat(subject_ids, cell_counts)
+    n = len(selected_subjects)
+
+    data = [{**subject_meta[s], "subject": s} for s in selected_subjects]
+    df = pd.DataFrame(data, index=[f"{prefix}_cell_{i}" for i in range(n)])
     return df[obs_columns]
 
 # Helper function to generate count matrices with simulated HVGs
@@ -88,14 +105,14 @@ def generate_counts_with_hvgs(n_cells, n_genes, hvg_fraction=0.10, base_lam=1.5)
         
     return csr_matrix(counts)
 
-# Generate sparse count matrices with HVGs included
-X1 = generate_counts_with_hvgs(n_cells, n_genes, hvg_fraction=0.10, base_lam=1.5)
-X2 = generate_counts_with_hvgs(n_cells, n_genes, hvg_fraction=0.10, base_lam=2.0)
-
-# Build AnnData objects
+# Build obs first: the number of cells follows from the cells per subject
 var = pd.DataFrame(index=genes)
-obs1 = create_sample_obs("batch1", subject_ids)
-obs2 = create_sample_obs("batch2", subject_ids)
+obs1 = create_sample_obs("batch1")
+obs2 = create_sample_obs("batch2")
+
+# Generate sparse count matrices with HVGs included
+X1 = generate_counts_with_hvgs(len(obs1), n_genes, hvg_fraction=0.10, base_lam=1.5)
+X2 = generate_counts_with_hvgs(len(obs2), n_genes, hvg_fraction=0.10, base_lam=2.0)
 
 adata1 = ad.AnnData(X=X1, obs=obs1, var=var)
 adata2 = ad.AnnData(X=X2, obs=obs2, var=var)
