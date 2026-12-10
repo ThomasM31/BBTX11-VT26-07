@@ -1,90 +1,73 @@
 from binn import data_handling as dh
-from binn import custom_train_test_split as ctts
-from binn import shap_explainer
 import torch
 import torch.nn as nn
-import pandas as pd
-import anndata as ad
 import pickle
-from pathlib import Path
 import argparse
 from datetime import datetime as dt
 
+from shap_analysis.shap_utilities import rebuild_tensors, gene_level_shap, layerwise_shap
+
 from bbtx import Project
 
-# PATHS (data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable)
-RUN_PARAMS = 'mg_200_mc_200_mhvg1000'
-RUN_ID = None  # None = latest finished run; or e.g. '261202_153000_isabell'
-# train / test data
-tt_run = Project.at().find_run('full_pipeline', RUN_PARAMS, RUN_ID)
-tt_data_path = tt_run.processed
-mask_path = tt_run.masks
+ACTIVATION_FN = nn.Tanh()  # must match the activation the training used
 
-# generalizability data (latest finished run)
-gen_run = Project.at(dataset='gse157827').find_run('full_pipeline', RUN_PARAMS)
-gen_data_path = gen_run.processed
-
-# GLOBALS
-MASK_PATHS = [mask_path / f"oligo_exc3_exc2_vasc_immune_astro_inhi_opcs_exc1_layer_{i}_mask.csv" 
-            for i in range(5)]
-LR = 5e-4
-WEIGHT_DECAY = 0.3
-DROPOUT = 1.699e-1
-BATCH_SIZE = 32
-ACTIVATION_FN = nn.Tanh()
-
-
-def pipeline(date: str, 
-             m_paths=MASK_PATHS
+def pipeline(training, 
+             cell_type:str
              ):
     """
     Performs the full shap_pipeline(), including 
     """
-    args = dict(locals())  # this function's arguments
-    tt_run.log_step('shap', script=__file__, **args)
-    print("Starting pipeline...")
-    print("Fetching device...")
+    run = training.run
+    date = training.settings["started_as"]  # time stamp in the training's file names
+    data_info = f'{cell_type}_{run.params}'
+    dataset = training.run.info['dataset']
+
+    training.log_step('layerwise_shap', script=__file__, cell_type=cell_type, started_as=date)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    print("Reading masks & model files...")
-    masks = dh.read_masks(m_paths)
+    print(f"Reading masks for {cell_type}...")
+    mask_paths = [run.masks / f"{cell_type}_train_preprocessed_layer_{n}_mask.csv" for n in range(5)]
+    masks = dh.read_masks(mask_paths)
+
+    genes = list(masks['df0'].index)
+    if genes != sorted(genes):
+        # pad_align_data sorts the input genes, while mask rows keep their file order
+        print("WARNING: layer 0 mask genes are not sorted alphabetically; input columns "
+                "and mask rows may not refer to the same genes.")
+
+    print("Rebuilding input tensors...")
+    X_train_tensor, X_test_tensor = rebuild_tensors(run, cell_type, masks)
+    X_train_tensor, X_test_tensor = X_train_tensor.to(device), X_test_tensor.to(device)
+
+    print("Recreating BINN architecture...")
+    _, in_features, layers_list, tensor_masks = dh.compute_features(masks, device)
+    # lr / weight decay / dropout do not affect the eval-mode forward pass,
+    # but use the trained values when they were logged
+    hp = training.results_by().get(cell_type, {})
+    model, _, _, _ = dh.create_model(in_features, layers_list, tensor_masks, device,
+                                        lr=hp.get('hp_lr', 1e-3),
+                                        weight_decay=hp.get('hp_weight_decay', 0.0),
+                                        dropout=hp.get('hp_dropout', 0.0),
+                                        activation_fn=ACTIVATION_FN)
+
+    model_file = training.models / f"{date}_final_model_{data_info}.pt"
     
-    model_file        = tt_run.binn_models / f"binn_model_{date}.pth"
-    train_tensor_file = tt_run.binn_models / f"X_train_tensor_{date}.pt"
-    test_tensor_file  = tt_run.binn_models / f"X_test_tensor_{date}.pt"
-    gen_tensor_file   = tt_run.binn_models / f"X_gen_tensor_{date}.pt"
+    print(f"Loading weights from {model_file.name}...")
+    checkpoint = torch.load(model_file, map_location=device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()  # disables dropout for SHAP
 
-    print("Loading tensors...")
-    X_train_tensor = torch.load(train_tensor_file).to(device)
-    X_test_tensor  = torch.load(test_tensor_file).to(device)
-    X_gen_tensor   = torch.load(gen_tensor_file).to(device)
-
-    # Recreate the architecture 
-    print("Computing BINN features...")
-    mask_matrix_list, in_features, layers_list, tensor_masks = dh.compute_features(masks, device)
-
-    model, criterion, optimizer, scheduler = dh.create_model(in_features, layers_list, tensor_masks, 
-                                                             device, lr=LR, weight_decay=WEIGHT_DECAY,
-                                                             dropout=DROPOUT, activation_fn=ACTIVATION_FN)
-
-    # Load the model weights
-    model.load_state_dict(torch.load(model_file, map_location=device))
-    model.eval() # Set to evaluation mode for SHAP
-
-    print("Runnning shap for ROSMAP data set & generalizability data set")
     gene_names = masks['df0'].index.tolist()
-    shap_explanation = shap_explainer.perform_shap(model, X_train_tensor, X_test_tensor, gene_names, tt_run.shap_results, 'ROSMAP', date)
-
-    shap_explanation = shap_explainer.perform_shap(model, X_train_tensor, X_gen_tensor, gene_names, tt_run.shap_results, 'gen', date)
+    shap_explanation = gene_level_shap(model, X_train_tensor, X_test_tensor, gene_names, training, dataset, date, cell_type)
 
     # Save the shap explanation object
-    shap_filename = tt_run.shap_results / f"shap_explanation_{date}.pkl"
+    shap_filename = training.shap / f"shap_explanation_{cell_type}.pkl"
     with open(shap_filename, 'wb') as f:
         pickle.dump(shap_explanation, f)
     
     print("Creating layered SHAP...")
-    shap_df = shap_explainer.layerwise_shap(model, X_train_tensor, X_test_tensor, masks, device)
-    shap_filename = tt_run.shap_results / f"shap_explanation_layered_{date}.pkl"
+    shap_df = layerwise_shap(model, X_train_tensor, X_test_tensor, masks, device)
+    shap_filename = training.shap / f"shap_explanation_layered_{cell_type}.pkl"
     with open(shap_filename, 'wb') as f:
         pickle.dump(shap_df, f)
 

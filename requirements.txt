@@ -12,3 +12,5 @@ shap
 optuna
 jupyterlab
 scikit-misc
+holoviews
+bokeh
