@@ -17,17 +17,15 @@ def pipeline(training,
     """
     Performs the full shap_pipeline(), including 
     """
-    run = training.run
     date = training.settings["started_as"]  # time stamp in the training's file names
-    data_info = f'{cell_type}_{run.params}'
     dataset = training.run.info['dataset']
 
     training.log_step('layerwise_shap', script=__file__, cell_type=cell_type, started_as=date)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     print(f"Reading masks for {cell_type}...")
-    mask_paths = [run.masks / f"{cell_type}_train_preprocessed_layer_{n}_mask.csv" for n in range(5)]
-    masks = dh.read_masks(mask_paths)
+    # the training's own masks (HVG selection inside CV), else its run's
+    masks = dh.read_masks(training.mask_files(cell_type))
 
     genes = list(masks['df0'].index)
     if genes != sorted(genes):
@@ -36,7 +34,7 @@ def pipeline(training,
                 "and mask rows may not refer to the same genes.")
 
     print("Rebuilding input tensors...")
-    X_train_tensor, X_test_tensor = rebuild_tensors(run, cell_type, masks)
+    X_train_tensor, X_test_tensor = rebuild_tensors(training, cell_type, masks)
     X_train_tensor, X_test_tensor = X_train_tensor.to(device), X_test_tensor.to(device)
 
     print("Recreating BINN architecture...")
@@ -50,7 +48,7 @@ def pipeline(training,
                                         dropout=hp.get('hp_dropout', 0.0),
                                         activation_fn=ACTIVATION_FN)
 
-    model_file = training.models / f"{date}_final_model_{data_info}.pt"
+    model_file = training.model_file(cell_type)
     
     print(f"Loading weights from {model_file.name}...")
     checkpoint = torch.load(model_file, map_location=device)

@@ -13,16 +13,21 @@ import shap
 
 from binn import data_handling as dh
 
-def rebuild_tensors(run, cell_type: str, masks: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def rebuild_tensors(training, cell_type: str, masks: dict) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Recreates the train/test input tensors exactly as the CV pipelines fed them to the BINN:
     preprocessed h5ad -> patient-level rollup -> subset to mask genes -> pad + sort genes.
     All steps are deterministic, so this gives the same inputs as during training.
     """
-    train_adata = ad.read_h5ad(run.processed / f'{cell_type}_train_preprocessed.h5ad')
-    test_adata = ad.read_h5ad(run.processed / f'{cell_type}_test_preprocessed.h5ad')
+    # the training's own data (HVG selection inside CV), else its run's
+    train_adata = ad.read_h5ad(training.processed_file(cell_type, 'train'))
+    test_adata = ad.read_h5ad(training.processed_file(cell_type, 'test'))
 
-    patient_datasets = dh.rollup_to_patient_level({'test': test_adata, 'train': train_adata})
+    datasets = {'test': test_adata, 'train': train_adata}
+    if 'n_obs_aggregated' in train_adata.obs:
+        patient_datasets = dh.rollup_to_patient_level(datasets)
+    else:
+        patient_datasets = datasets  # a training's own data is already per patient
     datasets_aligned = dh.subset_genes(patient_datasets, masks['df0'])
     datasets_padded = dh.pad_align_data(datasets_aligned, masks['df0'])
 
