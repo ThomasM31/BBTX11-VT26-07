@@ -9,6 +9,9 @@
                                                      # one training (latest if no id)
     python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 --training TRAINING_ID
                                                      # finds the run holding that training
+    python -m bbtx --run ... RUN_ID --training TRAINING_ID --evaluation [EVALUATION_ID]
+                                                     # one evaluation of that training on
+                                                     # another dataset (latest if no id)
 
 Runs and trainings show as finished, FAILED (stopped with an error recorded by
 ``with run.recording():`` / ``with training.recording():``) or UNFINISHED (still
@@ -20,8 +23,9 @@ Add a note afterwards (RUN_ID, and TRAINING_ID if used, must be given explicitly
     python -m bbtx --run ... RUN_ID --training TRAINING_ID --note "diverged, don't use"
     python -m bbtx --run ... RUN_ID --training TRAINING_ID --step 2 --note "..."
                                                      # note on one step (numbers as shown)
+    python -m bbtx --run ... RUN_ID --training TRAINING_ID --evaluation EVALUATION_ID --note "..."
 
-Add --json to print the raw run.json / training.json.
+Add --json to print the raw run.json / training.json / evaluation.json.
 """
 
 from __future__ import annotations
@@ -116,6 +120,9 @@ def main() -> None:
                         help="VARIANT PARAMS [RUN_ID]: show one run")
     parser.add_argument("--training", nargs="?", const="", metavar="TRAINING_ID",
                         help="with --run: show one training of that run (latest if no id)")
+    parser.add_argument("--evaluation", nargs="?", const="", metavar="EVALUATION_ID",
+                        help="with --training: show one evaluation of that training on "
+                             "another dataset (latest if no id)")
     parser.add_argument("--note", help="with --run RUN_ID [--training ID]: add this note")
     parser.add_argument("--step", type=int, help="with --note: put the note on this step")
     parser.add_argument("--json", action="store_true", help="print the raw JSON record")
@@ -124,8 +131,9 @@ def main() -> None:
     project = Project.at(args.location, args.dataset)
 
     if not args.run:
-        if args.training is not None or args.note or args.step:
-            parser.error("--training, --note and --step need --run VARIANT PARAMS RUN_ID")
+        if args.training is not None or args.evaluation is not None or args.note or args.step:
+            parser.error("--training, --evaluation, --note and --step need "
+                         "--run VARIANT PARAMS RUN_ID")
         print(project)
         runs = project.runs(args.variant)
         print(f"\nRuns ({len(runs)}), oldest first:")
@@ -142,6 +150,10 @@ def main() -> None:
                      "explicitly, so it can't land on the wrong one")
     if args.step and not args.note:
         parser.error("--step only goes with --note")
+    if args.evaluation is not None and not args.training:
+        parser.error("--evaluation needs --training TRAINING_ID")
+    if args.note and args.evaluation == "":
+        parser.error("to add a note, give the EVALUATION_ID explicitly")
 
     if args.training and not run_id:
         # A training id without a run id: look for the run that holds it,
@@ -163,6 +175,9 @@ def main() -> None:
     rec: _Record = run
     if args.training is not None:
         rec = run.find_training(None, args.training or None, finished_only=False)
+    training = rec
+    if args.evaluation is not None:
+        rec = training.find_evaluation(None, args.evaluation or None, finished_only=False)
 
     if args.note:
         try:
@@ -177,6 +192,12 @@ def main() -> None:
         print(json.dumps(rec.info, indent=2))
         return
     print(describe(rec))
+    if rec is training and rec is not run:
+        evaluations = training.evaluations()
+        if evaluations:
+            print(f"\nEvaluations on other datasets ({len(evaluations)}), oldest first:")
+            for e in evaluations:
+                print("  " + e.summary())
     if rec is run:
         trainings = run.trainings()
         print(f"\nTrainings ({len(trainings)}), oldest first:")

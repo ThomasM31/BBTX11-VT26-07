@@ -61,6 +61,7 @@ Everything lives under the data root, laid out the same way on every machine:
         training.json               who, when, which commit, settings, note, results
         provenance/
         models/ results/ shap/ figures/
+        generalization/<dataset>/<evaluation_id>/   this model tested on another cohort
 ```
 - **variant:** the preprocessing pipeline, e.g. `full_pipeline`, `danish` or `hvg_non_pseudo`.
 - **params:** the settings string, e.g. `mg_200_mc_200_mhvg1000`.
@@ -96,6 +97,50 @@ preprocessed data and masks never mixes or overwrites their files. In
 - **Results:** each cell type's test and CV scores are added as a `result` step.
 - **`training.finish()`** at the end marks the training as finished. Later steps,
   such as SHAP, use the latest finished training unless given a training id.
+- **Trainings that select their own genes** (HVG selection inside CV,
+  [binn_pipeline_nestedCV_noHVG.ipynb](binn/binn_pipeline_nestedCV_noHVG.ipynb)) save
+  their masks and preprocessed data in their own `masks/` and `processed/`, since
+  these depend on the training's settings (`N_HVGS`, `N_LAYERS`). The other trainings
+  use their run's. `training.mask_files(cell_type)`, `training.processed_file(cell_type,
+  split)` and `training.model_file(cell_type)` find the right files either way; SHAP and
+  the generalisability notebooks use them. Older HVG-selection trainings still have
+  theirs in the run, where the last training on that run wrote them.
+
+### Generalisability (other cohorts)
+A BINN trained on ROSMAP is tested on another cohort (GSE157827) in two steps:
+
+1. **[generalize_full.ipynb](preprocessing/generalize_full.ipynb)** preprocesses the
+   cohort *for the genes of one ROSMAP model*. It starts a run in
+   `datasets/gse157827/runs/generalize_full/<params>/`, whose `run.json` records
+   under `based_on` what it was made for.
+   - **Genes:** instead of selecting new HVGs, it uses the genes the model was trained
+     on. They include every gene in the BINN's first layer.
+     - **Most trainings:** the columns of the run's
+       `<CELL_TYPE>_train_preprocessed.h5ad`. They are shared by every training on that
+       run, so `based_on` is the run.
+     - **HVG selection inside CV:** the HVGs that training chose
+       (`models/<started_as>_hvgs_<data_info>.csv`), so `based_on` is that training.
+       Set `TRAINING_ID` to pick it.
+   - **Missing genes:** genes the cohort lacks are set to 0, the average after
+     standardization. `processed/<CELL_TYPE>_genes.csv` lists which genes were found.
+   - **Cell type:** the cohort is not annotated by cell type, so only the
+     `all_cells_combined` model can be tested on it.
+   - **Standardization:** on the cohort's own subjects.
+2. **[binn_generalize.ipynb](binn/binn_generalize.ipynb)** tests the training on it.
+   This works for every training notebook: CV, nested CV, and nested CV with HVG
+   selection. Its results go into the training itself, next to the ROSMAP
+   test results:
+   ```
+   trainings/<training_id>/generalization/gse157827/<evaluation_id>/
+     evaluation.json       which cohort run, settings, note, results (per cell type)
+     results/ figures/ shap/
+   ```
+   It also adds an `evaluation` step to `training.json` and to the cohort run's `run.json`.
+
+`find_run(..., based_on=training)` picks cohort runs made for that training, or for
+its run. `based_on=run` picks only those made for the run itself. An evaluation
+refuses a cohort run that was made for anything else, since its genes would not
+match the model.
 
 ### Failed runs and trainings
 A run or training that stops before `finish()` stays unfinished, so later steps
@@ -219,8 +264,15 @@ training.log_step("shap", note="optional")
 # a note added afterwards
 training.add_note("diverged after epoch 200, don't use")
 
-# the generalisability cohort
-gen = Project.at(dataset="gse157827")
+# the generalisability cohort: a run made for a ROSMAP run, then a training tested on it
+gen = project.with_dataset("gse157827")
+gen_run = gen.new_run("generalize_full", run.params, based_on=run, settings={...})
+gen_run = gen.find_run("generalize_full", run.params, based_on=run)   # later steps
+evaluation = training.new_evaluation(gen_run, note="...")
+... write evaluation.results / evaluation.figures ...
+evaluation.log_step("result", cell_type="all_cells_combined", gen_roc_auc=0.64)
+evaluation.finish()
+training.find_evaluation("gse157827")                  # latest finished one
 ```
 Input folders (`raw`, `metadata`, `reactome`) are never created automatically.
 Output folders are created the first time you use them.
