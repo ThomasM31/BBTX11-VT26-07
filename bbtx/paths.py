@@ -37,18 +37,22 @@ and ``run.masks`` is ``.../masks``. The full layout under the data root:
 pseudo_non_hvg, ...) and ``params`` the settings string, e.g. "mg_200_mc_200_mhvg1000".
 ``run_id`` and ``training_id`` are "<YYMMDD_HHMMSS>_<user>": a new one every time
 preprocessing or training starts, so nothing is ever overwritten, even when two
-people run the same settings at the same time. A training can also get a label,
-"<YYMMDD_HHMMSS>_<user>_<label>", to make it easier to find.
+people run the same settings at the same time. A run or training can also get a label,
+"<YYMMDD_HHMMSS>_<user>_<label>", to make it easier to find. Give it when starting the run
+or training: renaming the folder afterwards breaks records that name it.
 
 Typical use::
 
     # preprocessing: start a new run
-    run = project.new_run("full_pipeline", "mg_200_mc_200_mhvg1000", settings={...}, note="...")
+    run = project.new_run("full_pipeline", "mg_200_mc_200_mhvg1000", settings={...}, note="...",
+                          label="mito10")   # optional, added to the folder name
     ...write to run.processed...
     run.finish()
 
-    # steps on a run: use the latest finished run (or pass run_id=... to pick one)
+    # steps on a run: use the latest finished run (or pass run_id=... to pick one;
+    # the id alone is enough, wherever the run is)
     run = project.find_run("full_pipeline", "mg_200_mc_200_mhvg1000")
+    run = project.find_run(run_id="<run_id>")
     run.log_step("masks", note="...", n_layers=4)
     ...write to run.masks...
 
@@ -71,6 +75,10 @@ Typical use::
     # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
     training = run.find_training("binn")
     training.log_step("shap", note="...")
+
+    # or without naming the run: by its id alone, or the latest finished BINN on any run
+    training = project.find_training("binn", "<training_id>")
+    run = training.run
 
     # a training's inputs, wherever they are (its own folder, else its run's)
     training.mask_files("Mic_combined")              # layer 0, 1, ... in order
@@ -376,7 +384,7 @@ class Project:
     # --- runs -----------------------------------------------------------------
     def new_run(self, variant: str, params: str = DEFAULT_PARAMS, *,
                 settings: dict | None = None, note: str | None = None,
-                based_on: Run | Training | None = None) -> Run:
+                based_on: Run | Training | None = None, label: str | None = None) -> Run:
         """Start a new run: a fresh, timestamped folder plus ``run.json``.
 
         ``settings``: the values used (thresholds, seeds...). ``note``: free text,
@@ -387,15 +395,20 @@ class Project:
         generalisability cohort is preprocessed for. Use the training when its genes
         are its own (HVG selection inside CV), the run when they are shared by every
         training on it. Recorded in ``run.json``; see ``Run.based_on``.
+        ``label``: a short tag added to the folder name to find it easily, e.g.
+        "mito10" gives ``<YYMMDD_HHMMSS>_<user>_mito10`` (cleaned as in ``new_training``).
+        Set it here rather than renaming the folder later: other records (cohort runs'
+        ``based_on``, evaluations) name the run by its folder.
         """
         params = params or DEFAULT_PARAMS
-        run_id = _new_folder(self.dir / "runs" / variant / params)
+        run_id = _new_folder(self.dir / "runs" / variant / params, label)
         run = Run(self, variant, params, run_id)
         run._save({
             "run_id": run_id,
             "dataset": self.dataset,
             "variant": variant,
             "params": params,
+            "label": _clean_label(label) or None,
             "based_on": _ref(based_on) if based_on else None,
             "note": note or None,
             "settings": settings or {},
@@ -418,16 +431,29 @@ class Project:
             found = [r for r in found if _made_for(r.info.get("based_on"), based_on)]
         return sorted(found, key=lambda r: _sort_key(r, r.run_id))
 
-    def find_run(self, variant: str, params: str = DEFAULT_PARAMS,
+    def find_run(self, variant: str | None = None, params: str | None = None,
                  run_id: str | None = None, *, finished_only: bool = True,
                  based_on: Run | Training | None = None) -> Run:
-        """A specific run (``run_id``), or else the latest finished one. With
-        ``based_on``, only runs made for it count (also checked for ``run_id``)."""
-        params = params or DEFAULT_PARAMS
+        """A specific run (``run_id``), or else the latest finished one of ``variant`` /
+        ``params`` (None = any). With ``based_on``, only runs made for it count (also
+        checked for ``run_id``).
+
+        A ``run_id`` alone is enough: run ids are unique within a dataset, so the run is
+        found wherever it is. ``variant``, if given, is then checked (a pipeline that
+        needs e.g. a pseudo_non_hvg run refuses another kind); ``params`` is not, as it
+        only narrows down which run is the latest."""
         if run_id:
-            run = Run(self, variant, params, run_id)
-            if not (run.dir / RUN_FILE).exists():
-                raise FileNotFoundError(f"No run {run_id!r} in {run.dir.parent}")
+            matches = [r for r in self.runs() if r.run_id == run_id]
+            if not matches:
+                raise FileNotFoundError(f"No run {run_id!r} in {self.dir / 'runs'}")
+            if len(matches) > 1:
+                where = ", ".join(f"{r.variant}/{r.params}" for r in matches)
+                raise ValueError(f"run {run_id!r} exists in several places ({where}); "
+                                 f"rename one of them")
+            run = matches[0]
+            if variant and run.variant != variant:
+                raise ValueError(f"run {run_id} is a {run.variant} run "
+                                 f"({run.variant}/{run.params}), not {variant}")
             if based_on is not None and not _made_for(run.info.get("based_on"), based_on):
                 raise ValueError(f"run {run_id} is based on "
                                  f"{_ref_text(run.info.get('based_on'))}, "
@@ -442,9 +468,44 @@ class Project:
         unfinished = ", ".join(r.run_id for r in candidates) or "none"
         made_for = f" based on {_ref_text(_ref(based_on))}" if based_on is not None else ""
         raise FileNotFoundError(
-            f"No finished {variant}/{params} run{made_for} in {self.dir / 'runs'} "
+            f"No finished {variant or '*'}/{params or '*'} run{made_for} in {self.dir / 'runs'} "
             f"(unfinished: {unfinished}). Run the preprocessing first, call run.finish() "
             f"at its end, or pass run_id=... explicitly."
+        )
+
+    # --- trainings, across all runs ------------------------------------------
+    def trainings(self, model: str | None = None) -> list[Training]:
+        """All trainings on any run of this dataset (optionally of one model), oldest first."""
+        found = [t for run in self.runs() for t in run.trainings(model)]
+        return sorted(found, key=lambda t: _sort_key(t, t.training_id))
+
+    def find_training(self, model: str | None = "binn", training_id: str | None = None, *,
+                      finished_only: bool = True) -> Training:
+        """A training found by its id alone, whatever run it is on, or else the latest
+        finished ``model`` training on any run (None = any model). Saves giving the
+        variant / params / run id: training ids are unique within a dataset."""
+        candidates = self.trainings(None if training_id else model)
+        if training_id:
+            matches = [t for t in candidates if t.training_id == training_id]
+            if not matches:
+                raise FileNotFoundError(f"No training {training_id!r} on any run in "
+                                        f"{self.dir / 'runs'}")
+            if len(matches) > 1:
+                where = ", ".join(f"{t.run.variant}/{t.run.params}/{t.run.run_id}"
+                                  for t in matches)
+                raise ValueError(f"training {training_id!r} exists on several runs ({where}); "
+                                 f"use find_run(...).find_training(...) to pick one")
+            return matches[0]
+        finished = [t for t in candidates if t.finished]
+        if finished_only and finished:
+            return finished[-1]
+        if not finished_only and candidates:
+            return candidates[-1]
+        unfinished = ", ".join(t.training_id for t in candidates) or "none"
+        raise FileNotFoundError(
+            f"No finished {model or ''} training on any run in {self.dir / 'runs'} "
+            f"(unfinished: {unfinished}). Call training.finish() at the end of the "
+            f"training, or pass training_id=... explicitly."
         )
 
     # --- shared by all datasets ---------------------------------------------

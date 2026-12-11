@@ -74,14 +74,20 @@ More details are at the top of [bbtx/paths.py](bbtx/paths.py).
 folder, so nothing is overwritten, even when the same settings are run twice or by
 two people at once. In [pipeline_full.ipynb](preprocessing/pipeline_full.ipynb):
 - **`NOTE`:** describe what is different about this run, e.g. `"mito threshold 10"`.
+- **`LABEL`** (optional): added to the folder name, `<YYMMDD_HHMMSS>_<user>_<LABEL>`,
+  to make the run easy to find. Set it here, not by renaming the folder afterwards:
+  cohort runs made for this run and evaluations name it by its folder.
 - **Last cell, `run.finish()`:** marks the run as finished. Only finished runs are
   picked up by the later steps, so a half-done run is never used by mistake.
 
 **Later steps build on a run.** Masks, trainings and plots work on an existing
 preprocessing run:
-- **Which run:** they use the latest *finished* run with the given variant and
-  params. To pick a specific one, set `RUN_ID = "261202_153000_isabell"` in the
-  notebook or script.
+- **Which run:** they use the latest *finished* run with the notebook's variant and
+  `RUN_PARAMS`. To pick a specific one, set `RUN_ID = "261202_153000_isabell"` in the
+  notebook. The id alone is enough: `RUN_PARAMS` is then ignored, and the run's own
+  params (`run.params`) are used in file names. A run of another variant is refused.
+- **Steps on a training** (SHAP, generalisability) only need `TRAINING_ID`: its run is
+  found from it. `None` takes the latest finished BINN training on any run.
 - **Steps such as masks and UMAPs** write into the run's folder and add a step
   entry, with an optional note, to its `run.json`. In
   [maskcreator.ipynb](pathways/maskcreator.ipynb), set `NOTE`.
@@ -168,8 +174,8 @@ later steps. There are two ways to carry on.
 and re-run the whole notebook. Then add a note to the stopped one, so others know
 it was replaced:
 ```
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 OLD_RUN_ID --note "failed: out of memory, redone as NEW_RUN_ID"
-python -m bbtx --run ... RUN_ID --training OLD_TRAINING_ID --note "stopped at Mic_combined, redone as NEW_TRAINING_ID"
+python -m bbtx --run OLD_RUN_ID --note "failed: out of memory, redone as NEW_RUN_ID"
+python -m bbtx --training OLD_TRAINING_ID --note "stopped at Mic_combined, redone as NEW_TRAINING_ID"
 ```
 You may delete the old folder if you're sure nothing in it is needed.
 
@@ -204,12 +210,12 @@ Runs, trainings and their steps can each have a note:
 - **When starting:** `NOTE` in the notebooks, or `note=` in code.
 - **Afterwards,** e.g. "diverged after epoch 200, don't use":
   ```
-  python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --note "use this one"
-  python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training TRAINING_ID --note "..."
-  python -m bbtx --run ... RUN_ID --training TRAINING_ID --step 2 --note "..."
+  python -m bbtx --run RUN_ID --note "use this one"
+  python -m bbtx --training TRAINING_ID --note "..."
+  python -m bbtx --training TRAINING_ID --step 2 --note "..."
   ```
   `--step` puts the note on one step, numbered as `python -m bbtx` shows them. The
-  run id, and the training id with `--training`, must be given explicitly. Each
+  id of the run or training must be given explicitly. Each
   note is saved with its date and author.
 
 **`run.json` and `training.json` record** the settings and note, the date and time, the user and
@@ -229,13 +235,15 @@ project = Project.at()                      # location from the environment vari
 project.raw, project.metadata, project.reactome
 
 # preprocessing: start a new run
+# label (optional) is added to the folder name: <YYMMDD_HHMMSS>_<user>_mito10
 run = project.new_run("full_pipeline", "mg_200_mc_200_mhvg1000",
-                      settings={...}, note="what is different this time")
+                      settings={...}, note="what is different this time", label="mito10")
 ... write to run.stratified / run.processed ...
 run.finish()
 
-# later steps: the latest finished run (or pass a run id as the third argument)
+# later steps: the latest finished run, or one run by its id alone
 run = project.find_run("full_pipeline", "mg_200_mc_200_mhvg1000")
+run = project.find_run(run_id="261202_153000_isabell")
 run.log_step("masks", note="optional", n_layers=4)
 ... read run.processed, write run.masks ...
 
@@ -258,6 +266,7 @@ done = training.results_by("cell_type")     # {"Mic_combined": {"test_auc": 0.71
 
 # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
 training = run.find_training("binn")
+training = project.find_training("binn", "261202_153000_isabell_CV")   # any run, by id
 training.log_step("shap", note="optional")
 ... read training.models, write training.shap ...
 
@@ -282,9 +291,10 @@ Output folders are created the first time you use them.
 python -m bbtx                                   # folders + all runs, oldest first
 python -m bbtx --variant full_pipeline           # runs of one pipeline only
 python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000            # latest run
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID     # one run
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training              # latest training
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training TRAINING_ID  # one training
+python -m bbtx --run RUN_ID                                          # one run, by id
+python -m bbtx --run RUN_ID --training                               # its latest training
+python -m bbtx --training TRAINING_ID                                # one training, by id
+python -m bbtx --training TRAINING_ID --evaluation                   # its latest evaluation
 ```
 - **The run list** shows each run's id, status (finished, FAILED or UNFINISHED), commit,
   branch, steps, number of trainings and note. A `+changes` after the commit means

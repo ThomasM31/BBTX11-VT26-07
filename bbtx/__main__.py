@@ -5,11 +5,11 @@
     python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 [RUN_ID]
                                                      # one run: folders, steps, trainings
                                                      # (latest run if no RUN_ID)
-    python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training [TRAINING_ID]
-                                                     # one training (latest if no id)
-    python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 --training TRAINING_ID
-                                                     # finds the run holding that training
-    python -m bbtx --run ... RUN_ID --training TRAINING_ID --evaluation [EVALUATION_ID]
+    python -m bbtx --run RUN_ID                      # one run, by its id alone
+    python -m bbtx --run ... --training              # latest training on that run
+    python -m bbtx --training TRAINING_ID            # one training, by its id alone
+                                                     # (its run is found from it)
+    python -m bbtx --training TRAINING_ID --evaluation [EVALUATION_ID]
                                                      # one evaluation of that training on
                                                      # another dataset (latest if no id)
 
@@ -17,13 +17,13 @@ Runs and trainings show as finished, FAILED (stopped with an error recorded by
 ``with run.recording():`` / ``with training.recording():``) or UNFINISHED (still
 going, or killed before it could record why).
 
-Add a note afterwards (RUN_ID, and TRAINING_ID if used, must be given explicitly):
+Add a note afterwards (the id of what it goes on must be given explicitly):
 
-    python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --note "use this one"
-    python -m bbtx --run ... RUN_ID --training TRAINING_ID --note "diverged, don't use"
-    python -m bbtx --run ... RUN_ID --training TRAINING_ID --step 2 --note "..."
+    python -m bbtx --run RUN_ID --note "use this one"
+    python -m bbtx --training TRAINING_ID --note "diverged, don't use"
+    python -m bbtx --training TRAINING_ID --step 2 --note "..."
                                                      # note on one step (numbers as shown)
-    python -m bbtx --run ... RUN_ID --training TRAINING_ID --evaluation EVALUATION_ID --note "..."
+    python -m bbtx --training TRAINING_ID --evaluation EVALUATION_ID --note "..."
 
 Add --json to print the raw run.json / training.json / evaluation.json.
 """
@@ -34,7 +34,7 @@ import argparse
 import json
 import sys
 
-from bbtx.paths import DEFAULT_DATASET, DEFAULT_PARAMS, Project, _Record
+from bbtx.paths import DEFAULT_DATASET, Project, Training, _Record
 
 
 def _when(iso: str | None) -> str:
@@ -109,6 +109,12 @@ def _last_frame(tb: str) -> str:
     return frames[-1] if frames else ""
 
 
+def _is_run_id(project: Project, arg: str) -> bool:
+    """Whether ``--run ARG`` names a run by id rather than a variant."""
+    return (not (project.dir / "runs" / arg).is_dir()
+            and any(r.run_id == arg for r in project.runs()))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -117,37 +123,21 @@ def main() -> None:
     parser.add_argument("--dataset", default=DEFAULT_DATASET)
     parser.add_argument("--variant", help="only list runs of this variant")
     parser.add_argument("--run", nargs="+", metavar="ARG",
-                        help="VARIANT PARAMS [RUN_ID]: show one run")
+                        help="VARIANT [PARAMS [RUN_ID]] or RUN_ID alone: show one run")
     parser.add_argument("--training", nargs="?", const="", metavar="TRAINING_ID",
-                        help="with --run: show one training of that run (latest if no id)")
+                        help="show one training, by its id alone; without an id, the "
+                             "latest training on the --run run")
     parser.add_argument("--evaluation", nargs="?", const="", metavar="EVALUATION_ID",
                         help="with --training: show one evaluation of that training on "
                              "another dataset (latest if no id)")
-    parser.add_argument("--note", help="with --run RUN_ID [--training ID]: add this note")
+    parser.add_argument("--note", help="with --run RUN_ID or --training TRAINING_ID [--evaluation ID]: "
+                                       "add this note")
     parser.add_argument("--step", type=int, help="with --note: put the note on this step")
     parser.add_argument("--json", action="store_true", help="print the raw JSON record")
     args = parser.parse_args()
 
     project = Project.at(args.location, args.dataset)
 
-    if not args.run:
-        if args.training is not None or args.evaluation is not None or args.note or args.step:
-            parser.error("--training, --evaluation, --note and --step need "
-                         "--run VARIANT PARAMS RUN_ID")
-        print(project)
-        runs = project.runs(args.variant)
-        print(f"\nRuns ({len(runs)}), oldest first:")
-        for run in runs:
-            print("  " + run.summary())
-        return
-
-    if len(args.run) > 3:
-        parser.error("--run takes VARIANT [PARAMS [RUN_ID]]")
-    variant, params, run_id = (args.run + [None, None])[:3]
-    params = params or DEFAULT_PARAMS
-    if args.note and (not run_id or args.training == ""):
-        parser.error("to add a note, give the RUN_ID (and the TRAINING_ID with --training) "
-                     "explicitly, so it can't land on the wrong one")
     if args.step and not args.note:
         parser.error("--step only goes with --note")
     if args.evaluation is not None and not args.training:
@@ -155,29 +145,48 @@ def main() -> None:
     if args.note and args.evaluation == "":
         parser.error("to add a note, give the EVALUATION_ID explicitly")
 
-    if args.training and not run_id:
-        # A training id without a run id: look for the run that holds it,
-        # instead of only searching the latest run.
-        holders = [r for r in project.runs(variant, params)
-                   if (r.dir / "trainings" / args.training).is_dir()]
-        if not holders:
-            elsewhere = [r for r in project.runs()
-                         if (r.dir / "trainings" / args.training).is_dir()]
-            hint = ("; it is in " + ", ".join(f"{r.variant}/{r.params}/{r.run_id}"
-                                              for r in elsewhere)) if elsewhere else ""
-            sys.exit(f"No training {args.training!r} in any {variant}/{params} run{hint}")
-        if len(holders) > 1:
-            sys.exit(f"Training {args.training!r} exists in several runs: "
-                     + ", ".join(r.run_id for r in holders) + ". Give the RUN_ID.")
-        run_id = holders[0].run_id
+    if not args.run and not args.training:
+        if args.training is not None or args.note:
+            parser.error("--training without an id, and --note, need --run ... RUN_ID "
+                         "or --training TRAINING_ID")
+        print(project)
+        runs = project.runs(args.variant)
+        print(f"\nRuns ({len(runs)}), oldest first:")
+        for run in runs:
+            print("  " + run.summary())
+        return
 
-    run = project.find_run(variant, params, run_id, finished_only=False)
-    rec: _Record = run
-    if args.training is not None:
-        rec = run.find_training(None, args.training or None, finished_only=False)
-    training = rec
-    if args.evaluation is not None:
-        rec = training.find_evaluation(None, args.evaluation or None, finished_only=False)
+    try:
+        if args.training:
+            # a training id alone is enough: find the run that holds it
+            training = project.find_training(None, args.training, finished_only=False)
+            run = training.run
+            # --run is not needed, but if given it must fit
+            path = [run.variant, run.params, run.run_id]
+            if args.run and args.run not in ([run.run_id], path[:len(args.run)]):
+                    sys.exit(f"Training {args.training!r} is on run "
+                             f"{run.variant}/{run.params}/{run.run_id}, not {' '.join(args.run)}")
+            rec: _Record = training
+        else:
+            if len(args.run) > 3:
+                parser.error("--run takes VARIANT [PARAMS [RUN_ID]], or RUN_ID alone")
+            if len(args.run) == 1 and _is_run_id(project, args.run[0]):
+                variant, params, run_id = None, None, args.run[0]
+            else:
+                variant, params, run_id = (args.run + [None, None])[:3]
+            if args.note and not run_id:
+                parser.error("to add a note, give the RUN_ID explicitly (or --training "
+                             "TRAINING_ID), so it can't land on the wrong one")
+            run = project.find_run(variant, params, run_id, finished_only=False)
+            rec = run
+            if args.training is not None:  # without an id: the latest on this run
+                if args.note:
+                    parser.error("to add a note, give the TRAINING_ID explicitly")
+                rec = training = run.find_training(None, None, finished_only=False)
+        if args.evaluation is not None:
+            rec = training.find_evaluation(None, args.evaluation or None, finished_only=False)
+    except (FileNotFoundError, ValueError) as e:
+        sys.exit(str(e))
 
     if args.note:
         try:
@@ -192,7 +201,7 @@ def main() -> None:
         print(json.dumps(rec.info, indent=2))
         return
     print(describe(rec))
-    if rec is training and rec is not run:
+    if isinstance(rec, Training):
         evaluations = training.evaluations()
         if evaluations:
             print(f"\nEvaluations on other datasets ({len(evaluations)}), oldest first:")
