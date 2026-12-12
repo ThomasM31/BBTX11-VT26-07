@@ -5,8 +5,8 @@ import json
 
 # Own files
 sys.path.append(os.path.abspath("..")) # so we can import binn_model, binn_training
-from binn_model import BINN
-import binn_training as bt
+from binn.binn_model import BINN
+from binn import binn_training as bt
 
 
 import optuna

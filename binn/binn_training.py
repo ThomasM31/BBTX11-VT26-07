@@ -3,7 +3,7 @@ from anndata.experimental import AnnLoader
 import sys
 import os
 sys.path.append(os.path.abspath("..")) # so we can import binn_model
-from binn_model import BINN
+from binn.binn_model import BINN
 import torch.nn as nn
 import torch.optim
 import pandas as pd

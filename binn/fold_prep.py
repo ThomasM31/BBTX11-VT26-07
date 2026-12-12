@@ -11,7 +11,7 @@ sys.path += [str(ROOT), str(ROOT / 'preprocessing'), str(ROOT / 'pathways')]
 
 import preprocess as pre
 from MaskCreator import PathwayNetwork
-import data_handling as dh
+from binn import data_handling as dh
 
 def load_pathway_conns(connectivity_file):
     """Lifted out of MaskCreator.main so it can be reused."""
