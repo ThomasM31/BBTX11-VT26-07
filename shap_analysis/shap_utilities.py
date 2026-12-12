@@ -1,23 +1,53 @@
-import shap
-import numpy as np
+from pathlib import Path
+from datetime import datetime as dt
+import logging
+
+import anndata as ad
 import pandas as pd
+import numpy as np
 import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
-from pathlib import Path
-from datetime import datetime as dt
 import torch.nn.functional as F
-import logging
+import shap
 
-def perform_shap(
+from binn import data_handling as dh
+
+def rebuild_tensors(training, cell_type: str, masks: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Recreates the train/test input tensors exactly as the CV pipelines fed them to the BINN:
+    preprocessed h5ad -> patient-level rollup -> subset to mask genes -> pad + sort genes.
+    All steps are deterministic, so this gives the same inputs as during training.
+    """
+    # the training's own data (HVG selection inside CV), else its run's
+    train_adata = ad.read_h5ad(training.processed_file(cell_type, 'train'))
+    test_adata = ad.read_h5ad(training.processed_file(cell_type, 'test'))
+
+    datasets = {'test': test_adata, 'train': train_adata}
+    if 'n_obs_aggregated' in train_adata.obs:
+        patient_datasets = dh.rollup_to_patient_level(datasets)
+    else:
+        patient_datasets = datasets  # a training's own data is already per patient
+    datasets_aligned = dh.subset_genes(patient_datasets, masks['df0'])
+    datasets_padded = dh.pad_align_data(datasets_aligned, masks['df0'])
+
+    def to_tensor(adata):
+        X = adata.X.toarray() if hasattr(adata.X, 'toarray') else adata.X
+        return torch.tensor(X, dtype=torch.float32)
+
+    return to_tensor(datasets_padded['train']), to_tensor(datasets_padded['test'])
+
+
+def gene_level_shap(
         model: nn.Module, 
         X_train_tensor: torch.Tensor, 
         X_test_tensor: torch.Tensor,
         gene_names: list[str],
-        figpath: Path,
-        dataset: str,
-        date: str
-        ) -> None:
+        training,
+        dataset,
+        date,
+        cell_type: str
+        ) -> shap.Explanation:
     
     device = next(model.parameters()).device
     
@@ -70,31 +100,33 @@ def perform_shap(
 
     print("\nGENERATING PLOTS...")
 
-    # Extract the baseline expected value
-    try:
-        base_value = explainer.expected_value
-    except AttributeError:
-        print("Expected value not found in explainer. Calculating from background...")
-        with torch.no_grad():
-            base_value = model(background).mean(dim=0).cpu().numpy()
-            base_value = base_value[0]
-    
+    # Baseline = mean model output over the background set.
+    # (GradientExplainer does not provide expected_value, so compute it once here
+    # and use the same value for the Explanation and the saved file.)
+    with torch.no_grad():
+        base_value = model(background).mean(dim=0).cpu().numpy()
+    base_value = float(np.ravel(base_value)[0])  # use [1] if you explain class 1 of a multi-output model
+
     # Build the SHAP explanation object manually
     shap_explanation = shap.Explanation(
-        values=shap_matrix,                  
-        base_values=base_value,              
-        data=test_patients.cpu().numpy(),          
-        feature_names=gene_names  
+        values=shap_matrix,
+        base_values=base_value,
+        data=test_patients.cpu().numpy(),
+        feature_names=gene_names
     )
+
+    np.save(training.shap / f'base_value_{cell_type}.npy', base_value)
 
     # Save rawdata for figures:
     # E.g. the SHAP-matrix (importance for each gene per patient)
     shap_df = pd.DataFrame(shap_matrix, columns=gene_names)
-    shap_df.to_csv(figpath / f'real_shap_values_{stage}_{date}.csv', index=False)
+    shap_df.to_csv(training.shap / f'real_shap_values_{cell_type}.csv', index=False)
     raw_expr_df = pd.DataFrame(test_patients.cpu().numpy(), columns=gene_names)
-    raw_expr_df.to_csv(figpath / f'real_expression_values_{stage}_{date}.csv', index=False)
+    raw_expr_df.to_csv(training.shap / f'real_expression_values_{cell_type}.csv', index=False)
     
-    print(f"Data saved to CSV in: {figpath}")
+    print(f"Data saved to CSV in: {training.shap}")
+
+    return shap_explanation
 
 
 def layerwise_shap(model, X_train_tensor, X_test_tensor, masks, device):
@@ -165,3 +197,39 @@ def layerwise_shap(model, X_train_tensor, X_test_tensor, masks, device):
                 })
 
     return pd.DataFrame(all_edges)
+
+def plot_gene_level_shap(training, cell_type:str):
+    shap_df = pd.read_csv(training.shap / f'real_shap_values_{cell_type}.csv')
+    raw_expr_df = pd.read_csv(training.shap / f'real_expression_values_{cell_type}.csv')
+
+    alphabetical_genes = sorted(shap_df.columns.tolist())
+
+    shap_df_sorted = shap_df[alphabetical_genes]
+    raw_expr_sorted = raw_expr_df[alphabetical_genes]
+
+    base_value = float(np.load(training.shap / f'base_value_{cell_type}.npy'))
+
+    # Rebuild the object with alphabetical order
+    shap_explanation_sorted = shap.Explanation(
+        values=shap_df_sorted.values,
+        base_values=base_value, # Ensure this is the scalar or array you calculated/saved
+        data=raw_expr_sorted.values,
+        feature_names=alphabetical_genes
+    )
+
+    # generate the plots
+    print("Displaying Beeswarm Plot...")
+    shap.plots.beeswarm(shap_explanation_sorted, show=False, max_display=11)
+    plt.savefig(training.figures / f'beeswarm_{cell_type}.png', bbox_inches='tight')
+    plt.close()
+
+    for i in list(range(3)):
+        print(f"Displaying Waterfall Plot for Patient {i}...")
+        shap.plots.waterfall(shap_explanation_sorted[i], show=False, max_display=11)
+        plt.savefig(training.figures / f'waterfall_{cell_type}_{i}.png', bbox_inches='tight')
+        plt.close()
+
+    print("Displaying Violin Plot...")
+    shap.plots.violin(shap_explanation_sorted, show=False, max_display=11)
+    plt.savefig(training.figures / f'violin_plot_{cell_type}.png', bbox_inches='tight')
+    plt.close()
