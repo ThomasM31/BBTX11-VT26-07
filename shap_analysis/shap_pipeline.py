@@ -1,9 +1,24 @@
+"""SHAP analysis of a BINN training: gene-level and layer-wise SHAP per cell type.
+
+From the repository root::
+
+    python -m shap_analysis.shap_pipeline                      # latest finished BINN training
+    python -m shap_analysis.shap_pipeline --training 261202_153000_isabell_CV
+    python -m shap_analysis.shap_pipeline --training ... --cell-types Mic_combined Ast_combined
+    python -m shap_analysis.shap_pipeline --location workstation
+
+Results go to the training's ``shap/`` folder. Plots are made separately
+(run_shap_pipeline.ipynb).
+"""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo root, for binn / shap_analysis
+
 from binn import data_handling as dh
 import torch
 import torch.nn as nn
 import pickle
 import argparse
-from datetime import datetime as dt
 
 from shap_analysis.shap_utilities import rebuild_tensors, gene_level_shap, layerwise_shap
 
@@ -72,31 +87,30 @@ def pipeline(training,
     print("Pipeline completed!")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run annData objects through BINN pipeline")
-
-    parser.add_argument(
-        "date", 
-        type=str,
-        help="format YYMMDD_HHMM"
-    )
-
-    # Optional argument tune_hyperparameters
-    parser.add_argument(
-        "--tune_hyperparameters", 
-        type=bool,
-        default=False,
-        help="Tune hyperparameters or not, takes some time"
-    )
-
-    # Optional argument epochs
-    parser.add_argument(
-        "--epochs", 
-        type=int,
-        default=250,
-        help="Amount of epochs to run network for"
-    )
-
+    parser = argparse.ArgumentParser(
+        description="Compute gene-level and layer-wise SHAP for a BINN training")
+    parser.add_argument("--training", metavar="TRAINING_ID", default=None,
+                        help="the training to analyse; its run is found from the id "
+                             "(default: latest finished BINN training on any run)")
+    parser.add_argument("--cell-types", nargs="+", metavar="CELL_TYPE", default=None,
+                        help="cell types to analyse (default: all in the training's settings)")
+    parser.add_argument("--location", default=None,
+                        help="name from bbtx/locations.py or a path "
+                             "(default: BBTX_LOCATION / BBTX_DATA_ROOT)")
+    parser.add_argument("--dataset", default="rosmap", help="dataset of the training")
     args = parser.parse_args()
 
-    # Call pipeline with terminal arguments
-    pipeline(date=args.date)
+    training = Project.at(args.location, args.dataset).find_training("binn", args.training)
+    print(training)
+
+    trained = training.settings.get("cell_types") or []
+    cell_types = args.cell_types or trained
+    if not cell_types:
+        parser.error("the training records no cell types; give them with --cell-types")
+    unknown = [c for c in cell_types if trained and c not in trained]
+    if unknown:
+        parser.error(f"not in this training: {', '.join(unknown)} "
+                     f"(it has: {', '.join(trained)})")
+
+    for cell_type in cell_types:
+        pipeline(training, cell_type)
