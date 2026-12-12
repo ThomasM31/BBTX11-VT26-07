@@ -115,10 +115,11 @@ preprocessed data and masks never mixes or overwrites their files. In
 ### Generalisability (other cohorts)
 A BINN trained on ROSMAP is tested on another cohort (GSE157827) in two steps:
 
-1. **[generalize_full.ipynb](preprocessing/generalize_full.ipynb)** preprocesses the
+1. **[preprocess_generalize.ipynb](preprocessing/preprocess_generalize.ipynb)** preprocesses the
    cohort *for the genes of one ROSMAP model*. It starts a run in
-   `datasets/gse157827/runs/generalize_full/<params>/`, whose `run.json` records
-   under `based_on` what it was made for.
+   `datasets/gse157827/runs/generalize_<variant>/<params>/`, named after the ROSMAP
+   run's variant and params (e.g. `generalize_pseudo_non_hvg/mg_200_mc_200/`). Its
+   `run.json` records under `based_on` what it was made for.
    - **Genes:** instead of selecting new HVGs, it uses the genes the model was trained
      on. They include every gene in the BINN's first layer.
      - **Most trainings:** the columns of the run's
@@ -275,8 +276,8 @@ training.add_note("diverged after epoch 200, don't use")
 
 # the generalisability cohort: a run made for a ROSMAP run, then a training tested on it
 gen = project.with_dataset("gse157827")
-gen_run = gen.new_run("generalize_full", run.params, based_on=run, settings={...})
-gen_run = gen.find_run("generalize_full", run.params, based_on=run)   # later steps
+gen_run = gen.new_run(f"generalize_{run.variant}", run.params, based_on=run, settings={...})
+gen_run = gen.find_run(f"generalize_{run.variant}", run.params, based_on=run)   # later steps
 evaluation = training.new_evaluation(gen_run, note="...")
 ... write evaluation.results / evaluation.figures ...
 evaluation.log_step("result", cell_type="all_cells_combined", gen_roc_auc=0.64)

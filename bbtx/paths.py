@@ -86,11 +86,13 @@ Typical use::
     training.model_file("Mic_combined")              # <started_as>_final_model_<data_info>.pt
 
     # generalisability: preprocess another cohort for a training's genes, then test it.
-    # based_on=training; runs based on the training's run also count for it
+    # based_on=training; runs based on the training's run also count for it.
+    # Named after the ROSMAP run: generalize_full_pipeline, generalize_pseudo_non_hvg, ...
+    rosmap_run = training.run
     gen_run = project.with_dataset("gse157827").new_run(
-        "generalize_full", "mg_200_mc_200_mhvg1000", based_on=training, settings={...})
+        f"generalize_{rosmap_run.variant}", rosmap_run.params, based_on=training, settings={...})
     gen_run = project.with_dataset("gse157827").find_run(
-        "generalize_full", "mg_200_mc_200_mhvg1000", based_on=training)   # later steps
+        f"generalize_{rosmap_run.variant}", rosmap_run.params, based_on=training)   # later steps
     evaluation = training.new_evaluation(gen_run, settings={...}, note="...")
     ...write to evaluation.results...
     evaluation.log_step("result", cell_type="all_cells_combined", auc=0.64)
