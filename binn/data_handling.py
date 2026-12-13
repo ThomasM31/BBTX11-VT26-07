@@ -5,8 +5,9 @@ import json
 
 # Own files
 sys.path.append(os.path.abspath("..")) # so we can import binn_model, binn_training
-from binn_model import BINN
-import binn_training as bt
+from binn.binn_model import BINN
+from binn import binn_training as bt
+
 
 import optuna
 import anndata as ad
@@ -22,6 +23,48 @@ import scipy
 from sklearn.preprocessing import StandardScaler
 import matplotlib.pyplot as plt
 
+from dataclasses import dataclass
+from typing import Callable, Union
+from sklearn.metrics import (roc_auc_score, average_precision_score, accuracy_score,
+                             balanced_accuracy_score, f1_score, matthews_corrcoef,
+                             log_loss, brier_score_loss)
+
+@dataclass(frozen=True)
+class Metric:
+    name: str
+    fn: Callable                    # fn(y_true, y_input) -> float
+    uses_proba: bool                # True: probabilities, False: 0/1 predictions
+    greater_is_better: bool = True
+    threshold: float = 0.5          # only used when uses_proba=False
+
+    def __call__(self, y_true, probs) -> float:
+        y_in = probs if self.uses_proba else (probs >= self.threshold).astype(int)
+        return float(self.fn(y_true, y_in))
+
+    @property
+    def direction(self) -> str:     # for optuna.create_study
+        return "maximize" if self.greater_is_better else "minimize"
+
+    def best_index(self, curve) -> int:   # for picking the epoch
+        return int(np.argmax(curve) if self.greater_is_better else np.argmin(curve))
+
+METRICS = {
+    "roc_auc":           Metric("roc_auc", roc_auc_score, uses_proba=True),
+    "average_precision": Metric("average_precision", average_precision_score, uses_proba=True),
+    "log_loss":          Metric("log_loss", log_loss, uses_proba=True, greater_is_better=False),
+    "brier":             Metric("brier", brier_score_loss, uses_proba=True, greater_is_better=False),
+    "accuracy":          Metric("accuracy", accuracy_score, uses_proba=False),
+    "balanced_accuracy": Metric("balanced_accuracy", balanced_accuracy_score, uses_proba=False),
+    "f1":                Metric("f1", f1_score, uses_proba=False),
+    "mcc":               Metric("mcc", matthews_corrcoef, uses_proba=False),
+}
+
+def get_metric(metric: Union[str, Metric]) -> Metric:
+    if isinstance(metric, Metric):
+        return metric
+    if metric not in METRICS:
+        raise ValueError(f"Unknown metric '{metric}'. Options: {list(METRICS)}")
+    return METRICS[metric]
 
 def data_concatenate(acollection : AnnCollection):
     """
@@ -468,7 +511,9 @@ def create_model(in_features:int,
                  lr:float, 
                  weight_decay:float,
                  dropout:float,
-                 activation_fn=nn.LeakyReLU(0.1)):
+                 activation_fn=nn.LeakyReLU(0.1),
+                 epochs:int = 400
+                 ):
     """
     Instantiate BINN and accompanying criterion, optimizer and scheduler
     """
@@ -481,7 +526,8 @@ def create_model(in_features:int,
 
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=75, eta_min=1e-6)
+    # set T_max to nr of epochs to give a single smooth decay instead of cycling
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
 
     return model, criterion, optimizer, scheduler
 
@@ -545,6 +591,40 @@ def training_loop(model: BINN,
             print("Early stopping triggered!")
             history.update({"best_test_acc": best_test_acc})
             break
+    
+    return history
+
+def train_fixed_epochs(model, 
+                       train_loader, 
+                       criterion, 
+                       optimizer, 
+                       scheduler, 
+                       device,
+                       n_epochs: int, 
+                       save_path: Path, 
+                       data_info: str, 
+                       time: str,
+                       monitor_loader=None
+                       ) -> dict:
+    """Train for exactly n_epochs. monitor_loader is logged only, never used for decisions."""
+    
+    history = {'train_loss': [], 'train_acc': [], 'test_loss': [], 'test_acc': []}
+    
+    for epoch in range(n_epochs):
+        tl, ta = bt.train_one_epoch(model, train_loader, criterion, optimizer, device)
+        scheduler.step()
+        history['train_loss'].append(tl)
+        history['train_acc'].append(ta)
+        
+        if monitor_loader is not None:
+            ml, ma = bt.test_one_epoch(model, monitor_loader, criterion, device)
+            history['test_loss'].append(ml)
+            history['test_acc'].append(ma)
+    
+    torch.save(
+        {'epoch': n_epochs - 1, 
+         'model_state_dict': model.state_dict()},
+          save_path / f"{time}_final_model_{data_info}.pt")
     
     return history
 
@@ -677,18 +757,21 @@ def fetch_best_metrics(history:list) -> dict:
     
     return best_metrics
 
-def run_cross_validation(adata, 
-                        in_features:int, 
-                        layers_list:list, 
-                        tensor_masks:list, 
-                        device, 
-                        lr=4e-3,
-                        weight_decay=0.123,
-                        batch_size=32,
-                        dropout=0.5,
-                        activation_fn=nn.Tanh(),
-                        k=5, 
-                        epochs=150) -> list:
+
+def run_cross_validation(
+        adata, 
+        in_features:int, 
+        layers_list:list, 
+        tensor_masks:list, 
+        device, 
+        metric: Union[str, Metric],
+        lr=4e-3,
+        weight_decay=0.123,
+        batch_size=32,
+        dropout=0.5,
+        activation_fn=nn.Tanh(),
+        k=5, 
+        epochs=150) -> tuple[np.ndarray, int]:
     """
     Cross validate BINN
     Args:
@@ -697,14 +780,16 @@ def run_cross_validation(adata,
         epochs(int): 
 
     Returns:
-        AUC scores for each fold
+        Per fold AUCs at a shared epoch, and the epoch (1-indexed, number of epochs to train)
     """
+    metric = get_metric(metric)  # accept a name like 'roc_auc' as well as a Metric
+
     # Prepare indices and labels
     X_indices = np.arange(adata.n_obs)
     y_labels = adata.obs['AD_status'].values.astype(float)
     
     skf = StratifiedKFold(n_splits=k, shuffle=True, random_state=42)
-    fold_aucs = []
+    curves = np.zeros((k, epochs))
 
     for fold, (train_idx, val_idx) in enumerate(skf.split(X_indices, y_labels)):     
         # Create subsets
@@ -716,73 +801,160 @@ def run_cross_validation(adata,
         val_loader = make_annloader(val_sub, batch_size=batch_size, shuffle=False)
         
         # RE-INITIALIZE MODEL for each fold
-        binn, criterion, optimizer, scheduler = create_model(in_features, layers_list, tensor_masks, device, 
-                                                        lr=lr, weight_decay=weight_decay, dropout=dropout, activation_fn=activation_fn)
-        
-        best_fold_auc = 0
+        binn, criterion, optimizer, scheduler = create_model(
+            in_features, 
+            layers_list, 
+            tensor_masks, 
+            device, 
+            lr=lr, 
+            weight_decay=weight_decay, 
+            dropout=dropout, 
+            epochs=epochs,
+            activation_fn=activation_fn
+            )
         
         # Training Loop for this fold
         for epoch in range(epochs):
-            train_loss, train_acc = bt.train_one_epoch(binn, train_loader, criterion, optimizer, device)
-            #test_loss, test_acc = bt.test_one_epoch(binn, val_loader, criterion, device)
-
-            # Evaluate AUC at end of epoch
-            probs, targets, auc_score = evaluate_model_roc(binn, val_loader, device)
-            current_auc = roc_auc_score(targets, probs)
+            bt.train_one_epoch(binn, train_loader, criterion, optimizer, device)
+            scheduler.step()
+            curves[fold, epoch] = evaluate_model(binn, val_loader, device, metric)[2]
             
-            if current_auc > best_fold_auc:
-                best_fold_auc = current_auc
-        
-        print(f"Fold {fold+1} Best Test AUC: {best_fold_auc:.4f}")
-        fold_aucs.append(best_fold_auc)
+    best_epoch = metric.best_index(curves.mean(axis=0))
+    return curves[:, best_epoch], best_epoch + 1
 
-    # Final Results
-    print("\n" + "="*30)
-    print(f"Mean ROC-AUC: {np.mean(fold_aucs):.4f} +/- {np.std(fold_aucs):.4f}")
-    print("="*30)
-    return fold_aucs
+def evaluate_model(model, test_loader, device, metric: Metric):
+    model.eval()
+    all_probs = []
+    all_labels = []
+    
+    with torch.no_grad():
+        for batch in test_loader:
+            inputs = batch.X.float().to(device)
+
+            if type(batch.obs["AD_status"]) is pd.Series:
+                labels = torch.tensor(batch.obs['AD_status'].values.astype(float)).float().reshape(-1, 1).to(device)
+            else:
+                labels = batch.obs['AD_status'].detach().clone().float().reshape(-1, 1).to(device)
+            
+            logits = model(inputs)
+            # Apply sigmoid to get probabilities [0, 1]
+            probs = torch.sigmoid(logits)
+
+            all_labels.extend(labels.cpu().numpy())
+            all_probs.extend(probs.cpu().numpy())
+            
+    # fetch probabilites and target labels
+    probs, targets = np.array(all_probs).flatten(), np.array(all_labels).flatten()
+
+    return probs, targets, metric(targets, probs)
+
+def run_CV_nested(
+    adata,
+    in_features: int,
+    layers_list: list,
+    tensor_masks: list,
+    device,
+    eval_metric: str,
+    batch_size: int = 32,
+    activation_fn=nn.Tanh(),
+    k_outer: int = 5,
+    k_inner: int = 5,
+    epochs: int = 150,
+    n_trials: int = 30,
+    save_path=None, 
+    data_info='', 
+    time=''
+    ) -> tuple[np.ndarray, list[dict]]:
+
+    metric = get_metric(eval_metric)
+
+    y = adata.obs['AD_status'].values.astype(float)
+    outer = StratifiedKFold(n_splits=k_outer, shuffle=True, random_state=0)
+    outer_score, chosen = [], []
+
+    for fold, (tr, va) in enumerate(outer.split(np.zeros(len(y)), y)):
+        outer_train, outer_val, = adata[tr].copy(), adata[va].copy()
+
+        # INNER: tune hyperparams + epoch on outer_train only
+        best = hyperparameter_tuning_optuna(
+            outer_train, in_features, layers_list, tensor_masks, device, 
+            metric=metric, batch_size=batch_size, activation_fn=activation_fn,
+            k=k_inner, epochs=epochs, n_trials=n_trials
+        )
+
+        # refit a fresh model on all of outer train
+        model, crit, opt, sched = create_model(
+            in_features, layers_list, tensor_masks, device,
+            lr=best['lr'], weight_decay=best['weight_decay'],
+            dropout=best['dropout'], activation_fn=activation_fn,
+            epochs=best['tune_total_epochs']
+        )
+
+        train_fixed_epochs(
+            model, 
+            make_annloader(outer_train, batch_size, shuffle=True),
+            crit, opt, sched, device, n_epochs=best['epochs'],
+            save_path=save_path, data_info=f'{data_info}_outer{fold}', time=time)
+
+        # evaluate once on the untouched outer fold
+        _, _, score = evaluate_model(
+            model, 
+            make_annloader(outer_val, batch_size, shuffle=False), 
+            device, metric=metric)
+        
+        outer_score.append(score)
+        chosen.append(best)
+        print(f'Outer fold {fold+1}: score {eval_metric} = {score:.4f}, params={best}')
+
+    print(f"Nested CV Score ({eval_metric}): {np.mean(outer_score):.4f} +/- {np.std(outer_score):.4f}")
+    return np.array(outer_score), chosen
+
 
 def hyperparameter_tuning_optuna(adata, 
                                 in_features:int, 
                                 layers_list:list, 
-                                tensor_masks:list, 
-                                device, 
+                                tensor_masks:list,
+                                device,
+                                metric: Union[str, Metric],
                                 batch_size=32,
                                 activation_fn=nn.Tanh(),
                                 k=5, 
-                                epochs=150) -> dict:
+                                epochs=150,
+                                n_trials=30) -> dict:
     """
     Hyperparameter tune the BINN model in regard to learning rate and weight decay
     """
+    metric = get_metric(metric)
+
     def objective(trial) -> float:
-        # Let Optuna suggest the hyperparameters for this run
-        lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
-        weight_decay = trial.suggest_float("weight_decay", 1e-4, 1e-1, log=True)
-        dropout = trial.suggest_float("dropout", 0.1, 0.5, log=True)
-        
-        # Run your existing CV function, passing the suggested params
-        fold_aucs = run_cross_validation(adata, in_features, layers_list, tensor_masks, 
-                                            device, k=k, epochs=epochs, lr=lr, weight_decay=weight_decay, 
-                                            batch_size=batch_size, dropout=dropout, activation_fn=activation_fn)
-        
-        mean_auc = np.mean(fold_aucs)
-        
-        # Optuna will try to MAXIMIZE this returned value
-        return mean_auc
+        hp = dict(
+            lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True),
+            weight_decay = trial.suggest_float("weight_decay", 1e-4, 1e-1, log=True),
+            dropout = trial.suggest_float("dropout", 0.1, 0.5, log=True)
+        )
+
+        fold_scores, best_epoch = run_cross_validation(
+            adata, in_features, layers_list, tensor_masks, device, metric=metric,
+            batch_size=batch_size, activation_fn=activation_fn, k=k, epochs=epochs, **hp
+        )
+
+        trial.set_user_attr("best_epoch", best_epoch)
+        return float(np.mean(fold_scores))
 
     # Create the study and optimize!
     print("Starting Optuna Hyperparameter Search...")
-    study = optuna.create_study(direction="maximize")
+    study = optuna.create_study(direction=metric.direction)
 
-    # Run 30 trials (takes time, but worth it)
-    study.optimize(objective, n_trials=30)
+    study.optimize(objective, n_trials=n_trials)
+    best = study.best_trial
 
-    # View the results
-    print("\n=== Best Hyperparameters ===")
-    print(study.best_params)
-    print(f"Best Mean CV ROC-AUC: {study.best_value:.4f}")
-
-    return study.best_params
+    print(f"Best {metric.name}: {best.value:.4f} at epoch {best.user_attrs['best_epoch']}, "
+          f"params={best.params}")
+    return {**best.params,
+            "epochs": best.user_attrs["best_epoch"],
+            "tune_total_epochs": epochs,
+            "metric": metric.name,
+            "cv_score": best.value}
 
 def save_test_results(model, test_loader, device, input_info, save_path: Path, time: str) -> pd.DataFrame:
     """
@@ -812,23 +984,55 @@ def save_test_results(model, test_loader, device, input_info, save_path: Path, t
     print(f"Saved: {f}")
     return df_res
 
-def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str, time:str) -> None:
+def plot_loss_accuracy(history:dict, path:Path, data_info:str, time:str):
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    # Loss plot
+    axes[0].plot(history['train_loss'], label='Training Loss', color='royalblue', linewidth=2)
+    axes[0].plot(history['test_loss'], label='Testing Loss', color='orange', linestyle='--', linewidth=2)
+    axes[0].set_title('Loss', fontsize=14)
+    axes[0].set_xlabel('Epochs', fontsize=12)
+    axes[0].set_ylabel('Loss (BCE)', fontsize=12)
+    axes[0].legend()
+    axes[0].grid(alpha=0.3)
+
+    # Accuracy plot
+    axes[1].plot(history['train_acc'], label='Training Accuracy', color='green', linewidth=2)
+    axes[1].plot(history['test_acc'], label='Testing Accuracy', color='red', linestyle='--', linewidth=2)
+    axes[1].set_title('Accuracy', fontsize=14)
+    axes[1].set_xlabel('Epochs', fontsize=12)
+    axes[1].set_ylabel('Accuracy', fontsize=12)
+    axes[1].legend()
+    axes[1].grid(alpha=0.3)
+
+    plt.suptitle('BINN Training Diagnostics', fontsize=16)
+    plt.tight_layout()
+    fig.savefig(path / f'{time}_training_curves_{data_info}.png')
+    plt.show()
+
+def confusion_matrix_binn(df_res: pd.DataFrame, save_path: Path, data_info: str, time: str, normalize: str | None = 'true') -> None:
     """
-    Confusion matrix plotting function for BINN 
+    Confusion matrix plotting function for BINN.
+    Each cell shows the raw count and, if normalize is set, the normalized value.
     """
     y_test = df_res["y_true"]
     # Convert probs to predictions
     df_res['y_pred'] = (df_res['y_prob'] > 0.5).astype(int)
     y_pred = df_res["y_pred"]
 
-    # Confusion matrix 
-    cm = confusion_matrix(y_test, y_pred, normalize='true')
-    cmap = plt.get_cmap('Blues')
-    cmd = ConfusionMatrixDisplay(cm, display_labels=["Healthy", "AD"])
-    cmd.plot(cmap=cmap)
+    cm_counts = confusion_matrix(y_test, y_pred)
+    cm_plot = confusion_matrix(y_test, y_pred, normalize=normalize) if normalize else cm_counts
+
+    cmd = ConfusionMatrixDisplay(cm_plot, display_labels=["Healthy", "AD"])
+    cmd.plot(cmap=plt.get_cmap('Blues'), values_format='.2f' if normalize else 'd')
+
+    # Overwrite each cell's text with "count\n(normalized)"
+    if normalize:
+        for i in range(cm_counts.shape[0]):
+            for j in range(cm_counts.shape[1]):
+                cmd.text_[i, j].set_text(f"{cm_counts[i, j]}\n({cm_plot[i, j]:.1%})")
 
     plt.title("Confusion Matrix (BINN)")
-    plt.savefig(save_path / f'{time}_confusion_matrix_BINN_{data_info}.png')
+    plt.savefig(save_path / f'{time}_confusion_matrix_BINN_{data_info}.png', bbox_inches='tight')
     plt.show()
     plt.close()
 
