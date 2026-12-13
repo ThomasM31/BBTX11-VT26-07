@@ -61,6 +61,7 @@ Everything lives under the data root, laid out the same way on every machine:
         training.json               who, when, which commit, settings, note, results
         provenance/
         models/ results/ shap/ figures/
+        generalization/<dataset>/<evaluation_id>/   this model tested on another cohort
 ```
 - **variant:** the preprocessing pipeline, e.g. `full_pipeline`, `danish` or `hvg_non_pseudo`.
 - **params:** the settings string, e.g. `mg_200_mc_200_mhvg1000`.
@@ -73,14 +74,20 @@ More details are at the top of [bbtx/paths.py](bbtx/paths.py).
 folder, so nothing is overwritten, even when the same settings are run twice or by
 two people at once. In [pipeline_full.ipynb](preprocessing/pipeline_full.ipynb):
 - **`NOTE`:** describe what is different about this run, e.g. `"mito threshold 10"`.
+- **`LABEL`** (optional): added to the folder name, `<YYMMDD_HHMMSS>_<user>_<LABEL>`,
+  to make the run easy to find. Set it here, not by renaming the folder afterwards:
+  cohort runs made for this run and evaluations name it by its folder.
 - **Last cell, `run.finish()`:** marks the run as finished. Only finished runs are
   picked up by the later steps, so a half-done run is never used by mistake.
 
 **Later steps build on a run.** Masks, trainings and plots work on an existing
 preprocessing run:
-- **Which run:** they use the latest *finished* run with the given variant and
-  params. To pick a specific one, set `RUN_ID = "261202_153000_isabell"` in the
-  notebook or script.
+- **Which run:** they use the latest *finished* run with the notebook's variant and
+  `RUN_PARAMS`. To pick a specific one, set `RUN_ID = "261202_153000_isabell"` in the
+  notebook. The id alone is enough: `RUN_PARAMS` is then ignored, and the run's own
+  params (`run.params`) are used in file names. A run of another variant is refused.
+- **Steps on a training** (SHAP, generalisability) only need `TRAINING_ID`: its run is
+  found from it. `None` takes the latest finished BINN training on any run.
 - **Steps such as masks and UMAPs** write into the run's folder and add a step
   entry, with an optional note, to its `run.json`. In
   [maskcreator.ipynb](pathways/maskcreator.ipynb), set `NOTE`.
@@ -96,6 +103,51 @@ preprocessed data and masks never mixes or overwrites their files. In
 - **Results:** each cell type's test and CV scores are added as a `result` step.
 - **`training.finish()`** at the end marks the training as finished. Later steps,
   such as SHAP, use the latest finished training unless given a training id.
+- **Trainings that select their own genes** (HVG selection inside CV,
+  [binn_pipeline_nestedCV_noHVG.ipynb](binn/binn_pipeline_nestedCV_noHVG.ipynb)) save
+  their masks and preprocessed data in their own `masks/` and `processed/`, since
+  these depend on the training's settings (`N_HVGS`, `N_LAYERS`). The other trainings
+  use their run's. `training.mask_files(cell_type)`, `training.processed_file(cell_type,
+  split)` and `training.model_file(cell_type)` find the right files either way; SHAP and
+  the generalisability notebooks use them. Older HVG-selection trainings still have
+  theirs in the run, where the last training on that run wrote them.
+
+### Generalisability (other cohorts)
+A BINN trained on ROSMAP is tested on another cohort (GSE157827) in two steps:
+
+1. **[preprocess_generalize.ipynb](preprocessing/preprocess_generalize.ipynb)** preprocesses the
+   cohort *for the genes of one ROSMAP model*. It starts a run in
+   `datasets/gse157827/runs/generalize_<variant>/<params>/`, named after the ROSMAP
+   run's variant and params (e.g. `generalize_pseudo_non_hvg/mg_200_mc_200/`). Its
+   `run.json` records under `based_on` what it was made for.
+   - **Genes:** instead of selecting new HVGs, it uses the genes the model was trained
+     on. They include every gene in the BINN's first layer.
+     - **Most trainings:** the columns of the run's
+       `<CELL_TYPE>_train_preprocessed.h5ad`. They are shared by every training on that
+       run, so `based_on` is the run.
+     - **HVG selection inside CV:** the HVGs that training chose
+       (`models/<started_as>_hvgs_<data_info>.csv`), so `based_on` is that training.
+       Set `TRAINING_ID` to pick it.
+   - **Missing genes:** genes the cohort lacks are set to 0, the average after
+     standardization. `processed/<CELL_TYPE>_genes.csv` lists which genes were found.
+   - **Cell type:** the cohort is not annotated by cell type, so only the
+     `all_cells_combined` model can be tested on it.
+   - **Standardization:** on the cohort's own subjects.
+2. **[binn_generalize.ipynb](binn/binn_generalize.ipynb)** tests the training on it.
+   This works for every training notebook: CV, nested CV, and nested CV with HVG
+   selection. Its results go into the training itself, next to the ROSMAP
+   test results:
+   ```
+   trainings/<training_id>/generalization/gse157827/<evaluation_id>/
+     evaluation.json       which cohort run, settings, note, results (per cell type)
+     results/ figures/ shap/
+   ```
+   It also adds an `evaluation` step to `training.json` and to the cohort run's `run.json`.
+
+`find_run(..., based_on=training)` picks cohort runs made for that training, or for
+its run. `based_on=run` picks only those made for the run itself. An evaluation
+refuses a cohort run that was made for anything else, since its genes would not
+match the model.
 
 ### Failed runs and trainings
 A run or training that stops before `finish()` stays unfinished, so later steps
@@ -115,44 +167,42 @@ never use it. To also record *why* it stopped, put the work inside
   cell type that failed while the loop goes on.
 
 ### Resuming a failed or stopped run or training
-There is no automatic resume. Re-running a notebook from the top always starts a
-**new** run or training, because `new_run` / `new_training` create a fresh folder.
-The stopped one is left as it is: FAILED or UNFINISHED, and skipped by later steps.
-There are two ways to carry on.
+Re-running a notebook from the top starts a **new** run or training in a fresh
+folder. The stopped one is left as it is: FAILED or UNFINISHED, and skipped by
+later steps. There are two ways to carry on.
 
 **1. Start again (simplest, and the only option for preprocessing).** Fix the problem
 and re-run the whole notebook. Then add a note to the stopped one, so others know
 it was replaced:
 ```
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 OLD_RUN_ID --note "failed: out of memory, redone as NEW_RUN_ID"
-python -m bbtx --run ... RUN_ID --training OLD_TRAINING_ID --note "stopped at Mic_combined, redone as NEW_TRAINING_ID"
+python -m bbtx --run OLD_RUN_ID --note "failed: out of memory, redone as NEW_RUN_ID"
+python -m bbtx --training OLD_TRAINING_ID --note "stopped at Mic_combined, redone as NEW_TRAINING_ID"
 ```
 You may delete the old folder if you're sure nothing in it is needed.
 
 **2. Continue the same training (BINN, to skip cell types that are already done).**
 Each finished cell type has a result step in `training.json`, and its files are in
-the training folder. To run only the missing ones in the same folder, change the
-training cell of the notebook before running it:
+the training folder. To run only the missing ones in the same folder, set the
+stopped training's id in the notebook and run it from the top, changing nothing else:
 ```python
-# instead of training = run.new_training(...):
-training = run.find_training(training_id="261202_153000_isabell")  # the stopped one
-now = training.info["settings"]["started_as"]   # same time stamp, so file names match
-done = {s["details"]["cell_type"] for s in training.info["steps"]
-        if s["step"].endswith("result")}
-cell_types = [c for c in cell_types if c not in done]
-
-with training.recording():
-    ...the loop as before...
-training.finish()
+RESUME_TRAINING_ID = "261202_153000_isabell"   # None = start a new training
 ```
-- **A cell type that stopped partway is started over** from epoch 0, since only
-  the best model so far is saved, not the full training state.
+`run.start_training(...)` then continues that training instead of creating a new one:
+- **The settings are checked.** They must be the ones the training was started
+  with, otherwise its cell types would no longer be comparable. If any differ,
+  it stops with a list of the differences; to change them, start a new training
+  (option 1). Only the time stamp `started_as` may differ.
+- **The original time stamp is reused** (`training.settings["started_as"]`), so
+  all file names in the training folder match.
+- **Cell types that already have a result are skipped.** A cell type that stopped
+  partway is started over from epoch 0, since only the best model so far is
+  saved, not the full training state.
 - **Hyperparameters** already saved for a cell type are reused if
   `TUNE_HYPERPARAMETERS = False`.
-- **Use the same code and settings** as the stopped training. Otherwise its cell
-  types are no longer comparable. If they differ, start a new training (option 1).
-- **`summary.csv` only lists the cell types run in this go.** The earlier ones are
-  in `training.json` and their own result files.
+- **`summary.csv` lists all cell types,** also those finished before the resume.
+- **The resume is logged** as a `resumed` step, with the cell types already done.
+  An unknown id, a training of another model or an already finished training is
+  refused.
 - **`finish()`** then marks the training finished. Its failures stay listed as
   history.
 
@@ -161,12 +211,12 @@ Runs, trainings and their steps can each have a note:
 - **When starting:** `NOTE` in the notebooks, or `note=` in code.
 - **Afterwards,** e.g. "diverged after epoch 200, don't use":
   ```
-  python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --note "use this one"
-  python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training TRAINING_ID --note "..."
-  python -m bbtx --run ... RUN_ID --training TRAINING_ID --step 2 --note "..."
+  python -m bbtx --run RUN_ID --note "use this one"
+  python -m bbtx --training TRAINING_ID --note "..."
+  python -m bbtx --training TRAINING_ID --step 2 --note "..."
   ```
   `--step` puts the note on one step, numbered as `python -m bbtx` shows them. The
-  run id, and the training id with `--training`, must be given explicitly. Each
+  id of the run or training must be given explicitly. Each
   note is saved with its date and author.
 
 **`run.json` and `training.json` record** the settings and note, the date and time, the user and
@@ -186,13 +236,15 @@ project = Project.at()                      # location from the environment vari
 project.raw, project.metadata, project.reactome
 
 # preprocessing: start a new run
+# label (optional) is added to the folder name: <YYMMDD_HHMMSS>_<user>_mito10
 run = project.new_run("full_pipeline", "mg_200_mc_200_mhvg1000",
-                      settings={...}, note="what is different this time")
+                      settings={...}, note="what is different this time", label="mito10")
 ... write to run.stratified / run.processed ...
 run.finish()
 
-# later steps: the latest finished run (or pass a run id as the third argument)
+# later steps: the latest finished run, or one run by its id alone
 run = project.find_run("full_pipeline", "mg_200_mc_200_mhvg1000")
+run = project.find_run(run_id="261202_153000_isabell")
 run.log_step("masks", note="optional", n_layers=4)
 ... read run.processed, write run.masks ...
 
@@ -209,16 +261,28 @@ with training.recording():
     ... train ...
 training.finish()
 
+# start a new training (resume=None) or continue an unfinished one with the same settings
+training = run.start_training("binn", resume=None, settings={...}, note="...")
+done = training.results_by("cell_type")     # {"Mic_combined": {"test_auc": 0.71, ...}}
+
 # steps on a training, e.g. SHAP: the latest finished BINN training (or pass its id)
 training = run.find_training("binn")
+training = project.find_training("binn", "261202_153000_isabell_CV")   # any run, by id
 training.log_step("shap", note="optional")
 ... read training.models, write training.shap ...
 
 # a note added afterwards
 training.add_note("diverged after epoch 200, don't use")
 
-# the generalisability cohort
-gen = Project.at(dataset="gse157827")
+# the generalisability cohort: a run made for a ROSMAP run, then a training tested on it
+gen = project.with_dataset("gse157827")
+gen_run = gen.new_run(f"generalize_{run.variant}", run.params, based_on=run, settings={...})
+gen_run = gen.find_run(f"generalize_{run.variant}", run.params, based_on=run)   # later steps
+evaluation = training.new_evaluation(gen_run, note="...")
+... write evaluation.results / evaluation.figures ...
+evaluation.log_step("result", cell_type="all_cells_combined", gen_roc_auc=0.64)
+evaluation.finish()
+training.find_evaluation("gse157827")                  # latest finished one
 ```
 Input folders (`raw`, `metadata`, `reactome`) are never created automatically.
 Output folders are created the first time you use them.
@@ -228,9 +292,10 @@ Output folders are created the first time you use them.
 python -m bbtx                                   # folders + all runs, oldest first
 python -m bbtx --variant full_pipeline           # runs of one pipeline only
 python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000            # latest run
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID     # one run
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training              # latest training
-python -m bbtx --run full_pipeline mg_200_mc_200_mhvg1000 RUN_ID --training TRAINING_ID  # one training
+python -m bbtx --run RUN_ID                                          # one run, by id
+python -m bbtx --run RUN_ID --training                               # its latest training
+python -m bbtx --training TRAINING_ID                                # one training, by id
+python -m bbtx --training TRAINING_ID --evaluation                   # its latest evaluation
 ```
 - **The run list** shows each run's id, status (finished, FAILED or UNFINISHED), commit,
   branch, steps, number of trainings and note. A `+changes` after the commit means
