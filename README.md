@@ -72,7 +72,7 @@ More details are at the top of [bbtx/paths.py](bbtx/paths.py).
 ### Runs
 **Preprocessing starts a new run every time.** Each run gets a new timestamped
 folder, so nothing is overwritten, even when the same settings are run twice or by
-two people at once. In [pipeline_full.ipynb](preprocessing/pipeline_full.ipynb):
+two people at once. In [preprocess_full.ipynb](preprocessing/preprocess_full.ipynb):
 - **`NOTE`:** describe what is different about this run, e.g. `"mito threshold 10"`.
 - **`LABEL`** (optional): added to the folder name, `<YYMMDD_HHMMSS>_<user>_<LABEL>`,
   to make the run easy to find. Set it here, not by renaming the folder afterwards:
@@ -96,7 +96,7 @@ preprocessing run:
 **Every training gets its own folder** inside the run it trains on:
 `trainings/<YYMMDD_HHMMSS>_<user>/`. Training several models on the same
 preprocessed data and masks never mixes or overwrites their files. In
-[binn_pipeline.ipynb](binn/binn_pipeline.ipynb):
+binn pipelines:
 - **`NOTE`:** what is different about this training, e.g. `"dropout 0.5"`.
 - **`training.json`** records the settings (epochs, learning rate, cell types...),
   the note, the date, the user and the code version, like `run.json` does.

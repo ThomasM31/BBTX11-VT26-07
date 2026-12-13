@@ -16,11 +16,6 @@ from bbtx import Project
 # Global configuration and directory setup
 # (data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable)
 project = Project.at()
-RUN_ID = None  # None = latest finished run; or e.g. '261202_153000_isabell'
-run = project.find_run('full_pipeline', 'mg_200_mc_200_mhvg1000', RUN_ID)
-save_path: Path = run.figures / 'sankey'
-save_path.mkdir(parents=True, exist_ok=True)
-run.log_step("sankey", script=__file__)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -153,7 +148,7 @@ def get_bidirectional_subnetwork(df, target_node):
 def plot_sankey(
         df: pd.DataFrame, 
         n_top: int = 10, 
-        filename: Path | str = save_path / 'sankey_diagram.html', 
+        filename: Path | str = 'sankey_diagram.html', 
         is_subnetwork_plot: bool =False, 
         output_node_label: str ='Output Node',
         no_labels: bool = False
@@ -355,7 +350,6 @@ def plot_sankey(
             label_position='outer',
             iterations=0,        
             show_values=False,
-            color_index=None 
         )
     )
     
@@ -410,24 +404,20 @@ def plot_sankey(
     hv.save(layout, filename, backend='bokeh')
     return layout
 
-
-shap_data = pd.read_pickle(project.legacy / 'results' / 'binn_model' / 'shap_explanation_layered_260508_0940.pkl')
-
-plot_sankey(shap_data, 10, save_path / 'sankey_top_10.html', output_node_label='AD')
-
-genes: list[tuple[str, int]] = [('UBB', 10), ('UBC', 10), ('PSMA1', 10), ('FYN', 10), ('ERBB4', 10)]
-for gene, n_top in genes:
-    downstream_df = get_subnetwork(shap_data, gene, direction='downstream')
-    fname_label = format_fname_label(gene)
+def plot_downstream_subnetwork(training, cell_type: str, process: str, n_top: int, save_path: Path):   
+    shap_data = pd.read_pickle(training.shap / f'shap_explanation_layered_{cell_type}.pkl')
+    df: pd.DataFrame = get_subnetwork(shap_data, process, direction='downstream')
+    fname_label = format_fname_label(readable_labels[process])
+    readable_label = readable_labels[process]
     plot_sankey(
-        downstream_df, 
+        df, 
         n_top=n_top, 
-        filename=save_path / f'{fname_label}_downstream.html',
-        output_node_label='AD'
+        filename=save_path / f'{fname_label}_downstream_subnetwork.html',
+        output_node_label=readable_label
     )
 
-draw_upstream: list[tuple[str, int]] = [('R-HSA-8953854', 10), ('R-HSA-162582', 10), ('R-HSA-69278', 10), ('R-HSA-5693606', 10), ('R-HSA-1500620', 10), ("R-HSA-5693606", 10), ("R-HSA-1640170",10)]
-for process, n_top in draw_upstream:
+def plot_upstream_subnetwork(training, cell_type: str, process: str, n_top: int, save_path: Path):
+    shap_data = pd.read_pickle(training.shap / f'shap_explanation_layered_{cell_type}.pkl')
     df: pd.DataFrame = get_subnetwork(shap_data, process, direction='upstream')
     fname_label = format_fname_label(readable_labels[process])
     readable_label = readable_labels[process]
@@ -438,15 +428,20 @@ for process, n_top in draw_upstream:
         output_node_label=readable_label
     )
 
-
-draw_downstream: list[tuple[str, int]] = [('R-HSA-69278', 10)]
-for process, n_top in draw_downstream:
-    df: pd.DataFrame = get_subnetwork(shap_data, process, direction='downstream')
-    fname_label = format_fname_label(readable_labels[process])
-    readable_label = readable_labels[process]
+def plot_downstream_gene(training, cell_type: str, gene: str, n_top: int, save_path: Path):
+    shap_data = pd.read_pickle(training.shap / f'shap_explanation_layered_{cell_type}.pkl')
+    downstream_df = get_subnetwork(shap_data, gene, direction='downstream')
+    fname_label = format_fname_label(gene)
     plot_sankey(
-        df, 
+        downstream_df, 
         n_top=n_top, 
-        filename=save_path / f'{fname_label}_downstream_subnetwork.html',
-        output_node_label=readable_label
+        filename=save_path / f'{fname_label}_downstream.html',
+        output_node_label='AD'
     )
+
+
+def plot_top_n(training, cell_type: str, n_top: int):
+    shap_data = pd.read_pickle(training.shap / f'shap_explanation_layered_{cell_type}.pkl')
+    plot_sankey(shap_data, n_top, training.figures / f'sankey_top_{n_top}.html', output_node_label='AD')
+
+
