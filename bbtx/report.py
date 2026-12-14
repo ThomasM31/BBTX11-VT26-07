@@ -844,7 +844,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .card dl{display:grid;grid-template-columns:90px 1fr;gap:3px 12px;margin:0;font-size:13.5px}
 .card dt{color:var(--text-2)}.card dd{margin:0}
 .cts{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
-.ct{border:1px solid var(--border);border-radius:10px;padding:4px 12px 8px;flex:1 1 260px;max-width:380px}
+.ct{border:1px solid var(--border);border-radius:10px;padding:4px 12px 8px;flex:1 1 260px;max-width:380px;min-width:0;overflow-wrap:anywhere}
 .badge{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px solid var(--border);color:var(--text-2)}
 .badge.finished{color:var(--good);border-color:currentColor}.badge.failed{color:var(--bad);border-color:currentColor}
 .badge.unfinished{color:var(--s4);border-color:currentColor}
