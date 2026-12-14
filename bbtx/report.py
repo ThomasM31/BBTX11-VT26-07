@@ -1265,12 +1265,21 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
                           f'{shap_preview(e, pnames)}</summary>{explain}'
                           + shap_entry(e, f"{name} · {e.cell_type}", pnames, pos) + '</details>'
                           for e in shap_es) + '</div>')
+    if len(per_ct) == 1 and len(gens) == 1:  # one of each: side by side, labelled
+        boxes = ('<div class="cts">'
+                 + per_ct[0].replace('<div class="ct">', '<div class="ct"><span class="kicker">'
+                                     'Held-out test</span>', 1)
+                 + gens[0].replace('<div class="ct gen">', '<div class="ct gen"><span class="kicker">'
+                                   'Generalisation</span>', 1) + '</div>')
+    else:
+        boxes = (f'<div class="cts">{"".join(per_ct)}</div>'
+                 + (f'<h4 class="sub">Generalisation</h4><div class="cts">{"".join(gens)}</div>'
+                    if gens else ""))
     wide = len(per_ct) + len(gens) > 3  # an open SHAP block widens the card in CSS
     return (f'<article class="card{" wide" if wide else ""}" id="t-{esc(t.training_id)}">'
             f'<header><i class="swatch big" {_c(slot)}></i><h3>{esc(name)}</h3>'
             f'{_badge(t.model.upper())}{_state_badge(state)}</header>'
-            f'<dl>{dl}</dl><div class="cts">{"".join(per_ct)}</div>'
-            + (f'<h4 class="sub">Generalisation</h4><div class="cts">{"".join(gens)}</div>' if gens else "")
+            f'<dl>{dl}</dl>' + boxes
             + shap + f'{figs}</article>')
 
 
@@ -1363,6 +1372,8 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .card dl{display:grid;grid-template-columns:90px 1fr;gap:3px 12px;margin:0;font-size:13.5px}
 .card dt{color:var(--text-2)}.card dd{margin:0}
 .cts{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
+.ct .kicker{display:block;margin-top:8px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--text-2)}
+.ct .kicker+h4{margin-top:2px}
 .ct{border:1px solid var(--border);border-radius:10px;padding:4px 12px 8px;flex:1 1 260px;max-width:380px;min-width:0;overflow-wrap:anywhere}
 .badge{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px solid var(--border);color:var(--text-2)}
 .badge.finished{color:var(--good);border-color:currentColor}.badge.failed{color:var(--bad);border-color:currentColor}
