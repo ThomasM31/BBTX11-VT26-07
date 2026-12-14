@@ -48,6 +48,7 @@ TOP_GENES = 15
 TOP_PATHWAYS = 10
 SANKEY_TOP = 8  # nodes per layer in the Sankey; the rest merge into "other"
 HEATMAP_ROWS = 20
+N_RESAMPLE = 2000  # bootstrap / permutation draws for AUC confidence intervals and p-values
 TOP_K = 20  # size of the top sets compared between trainings (Jaccard overlap)
 RANK_DEPTH = 50  # ranks deeper than this show as "not in top"
 
@@ -145,6 +146,30 @@ def _find_predictions(folder: Path, model: str, cell_type: str, started_as: str 
     return (own or found or [None])[-1]
 
 
+def _auc_rows(y: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """ROC AUC of every row of labels y against scores s (both k x n), ties averaged."""
+    from scipy.stats import rankdata
+    r = rankdata(s, axis=1)
+    n_pos = y.sum(axis=1)
+    n_neg = y.shape[1] - n_pos
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return ((r * y).sum(axis=1) - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
+
+
+def auc_uncertainty(y_true: np.ndarray, y_prob: np.ndarray, auc: float) -> dict:
+    """95% bootstrap interval of the AUC, and a permutation p-value against chance."""
+    rng = np.random.default_rng(0)  # the same numbers every time the report is made
+    n = len(y_true)
+    idx = rng.integers(0, n, (N_RESAMPLE, n))
+    boot = _auc_rows(y_true[idx], y_prob[idx])
+    boot = boot[~np.isnan(boot)]  # resamples with one class only
+    perm = _auc_rows(rng.permuted(np.tile(y_true, (N_RESAMPLE, 1)), axis=1),
+                     np.tile(y_prob, (N_RESAMPLE, 1)))
+    return {"auc_ci": (float(np.percentile(boot, 2.5)), float(np.percentile(boot, 97.5)))
+            if len(boot) else None,
+            "auc_p": float((1 + (perm >= auc).sum()) / (1 + N_RESAMPLE))}
+
+
 def prediction_metrics(df: pd.DataFrame) -> dict:
     from sklearn import metrics as m
 
@@ -161,8 +186,17 @@ def prediction_metrics(df: pd.DataFrame) -> dict:
         "f1": m.f1_score(y_true, y_pred, zero_division=0),
         "mcc": m.matthews_corrcoef(y_true, y_pred),
         "cm": m.confusion_matrix(y_true, y_pred, labels=[0, 1]).tolist(),
+        # calibration: how far the probabilities are from the truth, not just their order
+        "log_loss": m.log_loss(y_true, np.clip(y_prob, 1e-7, 1 - 1e-7), labels=[0, 1]),
+        "brier": m.brier_score_loss(y_true, y_prob),
     }
+    if "subject" in df.columns:
+        wrong = df.loc[y_pred != y_true, ["subject", "y_true", "y_prob"]]
+        out["wrong"] = sorted(((str(r.subject), int(r.y_true), float(r.y_prob))
+                               for r in wrong.itertuples()), key=lambda w: abs(w[1] - w[2]),
+                              reverse=True)  # most confidently wrong first
     if both:
+        out.update(auc_uncertainty(y_true, y_prob, out["roc_auc"]))
         fpr, tpr, _ = m.roc_curve(y_true, y_prob)
         out["roc"] = (fpr.tolist(), tpr.tolist())
     return out
@@ -849,7 +883,40 @@ def summary_html(path: Path | None) -> str:
     return f'<section class="summary"><h2>Takeaways</h2>{"".join(out)}</section>'
 
 
-def generalization_section(entries: list[Entry], names: dict) -> str:
+def _auc_ci(metrics: dict) -> str:
+    """'0.84 [0.67, 0.98]': the AUC and its 95% bootstrap interval."""
+    auc = _num(metrics.get("roc_auc"))
+    ci = metrics.get("auc_ci")
+    return fmt(auc) + (f' <span class="muted">[{fmt(ci[0], 2)}, {fmt(ci[1], 2)}]</span>' if ci else "")
+
+
+def _p(value) -> str:
+    v = _num(value)
+    return "–" if math.isnan(v) else f"{v:.3f}" if v >= 0.001 else "<0.001"
+
+
+def _calibration(metrics: dict) -> str:
+    return (f'log loss {fmt(_num(metrics.get("log_loss")), 2)} · '
+            f'Brier {fmt(_num(metrics.get("brier")), 2)}')
+
+
+def _always_wrong(entries: list[Entry]) -> dict[str, list[tuple[str, int, int]]]:
+    """Per cohort: subjects misclassified by every evaluation that lists subjects."""
+    by_cohort: dict[str, list[dict]] = {}
+    for e in entries:
+        for g in e.gens:
+            if "wrong" in g.metrics:
+                by_cohort.setdefault(g.dataset, []).append({w[0]: w[1] for w in g.metrics["wrong"]})
+    out = {}
+    for cohort, sets in by_cohort.items():
+        if len(sets) >= 2:
+            common = set.intersection(*(set(w) for w in sets))
+            out[cohort] = sorted((sub, sets[0][sub], len(sets)) for sub in common)
+    return out
+
+
+def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
+                           neg: str = "control") -> str:
     rows = []
     for e in entries:
         for g in e.gens:
@@ -859,22 +926,39 @@ def generalization_section(entries: list[Entry], names: dict) -> str:
             rows.append(
                 f'<tr><td><i class="swatch" {_c(e.color)}></i>{esc(names[e.training.training_id])}</td>'
                 f'<td>{esc(e.cell_type)}</td><td>{esc(g.dataset)}</td>'
-                f'<td class="num">{fmt(e.test_auc)}</td><td class="num">{fmt(auc)}</td>'
+                f'<td class="num">{fmt(e.test_auc)}</td><td class="num" data-sort="{auc}">{_auc_ci(g.metrics)}</td>'
                 f'<td class="num {cls}">{"" if math.isnan(delta) or delta < 0 else "+"}{fmt(delta)}</td>'
+                f'<td class="num">{_p(g.metrics.get("auc_p"))}</td>'
                 f'<td class="num">{fmt(_num(g.metrics.get("balanced_accuracy")))}</td>'
                 f'<td class="num">{fmt(_num(g.metrics.get("mcc")))}</td>'
+                f'<td class="num">{fmt(_num(g.metrics.get("log_loss")), 2)}</td>'
                 f'<td class="num">{fmt(g.metrics.get("n"))}</td>'
                 f'<td>{_badge(_state(g.evaluation), _state(g.evaluation))} '
-                f'<span class="muted">{esc(g.evaluation.evaluation_id)}</span></td></tr>')
+                f'<a href="#t-{esc(e.training.training_id)}" class="muted">{esc(g.evaluation.evaluation_id)}</a></td></tr>')
     if not rows:
         return ('<p class="callout">No generalisation evaluations are recorded for these trainings '
                 'yet. Run <code>binn/binn_generalize.ipynb</code> for a training and it will show '
                 'up here.</p>')
+    notes = []
+    for cohort, subs in _always_wrong(entries).items():
+        label = lambda y: pos if y == 1 else neg  # noqa: E731
+        notes.append(f'<p class="small">Misclassified by all {subs[0][2] if subs else ""} models on '
+                     f'<b>{esc(cohort)}</b>: '
+                     + (", ".join(f"{esc(sub)} <span class='muted'>(true {esc(label(y))})</span>"
+                                  for sub, y, _ in subs) if subs else "none")
+                     + ". Subjects every model gets wrong are worth a look (metadata, cell counts, "
+                       "cell-type composition).</p>")
     return ('<div class="table-wrap"><table class="metrics sortable"><thead><tr><th>Training</th>'
-            '<th>Cell type</th><th>Cohort</th><th>ROSMAP test AUC</th><th>External AUC</th>'
-            '<th data-tip="external minus ROSMAP test AUC">Δ AUC</th><th>Bal. acc.</th><th>MCC</th>'
+            '<th>Cell type</th><th>Cohort</th><th>ROSMAP test AUC</th>'
+            '<th data-tip="AUC on the external cohort, with its 95% bootstrap interval">External AUC</th>'
+            '<th data-tip="external minus ROSMAP test AUC">Δ AUC</th>'
+            f'<th data-tip="permutation test: chance of an AUC this high with shuffled labels ({N_RESAMPLE} shuffles)">p</th>'
+            '<th>Bal. acc.</th><th>MCC</th>'
+            '<th data-tip="calibration: lower is better; overconfident wrong predictions raise it">Log loss</th>'
             '<th>n</th><th>Evaluation</th></tr></thead><tbody>' + "".join(rows)
-            + "</tbody></table></div>")
+            + "</tbody></table></div>"
+            '<p class="muted small">With few subjects the intervals are wide: overlapping '
+            'intervals mean the models cannot be ranked on this cohort.</p>' + "".join(notes))
 
 
 def shap_section(entries: list[Entry], names: dict, pnames: dict, pos: str, neg: str) -> str:
@@ -1022,6 +1106,55 @@ def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
     return "".join(html_parts)
 
 
+def _cohort_run(g: Generalization) -> str:
+    """The cohort's preprocessing run and what it recorded about its genes and subjects."""
+    try:
+        run = g.evaluation.data_run
+    except Exception:  # renamed or not copied: the evaluation itself is still shown
+        ref = g.evaluation.info.get("data_run") or {}
+        return f'cohort run <code>{esc(ref.get("run", "?"))}</code> <span class="muted">(not found)</span>'
+    bits = [f'cohort run <code>{esc(run.run_id)}</code>']
+    genes_from = run.settings.get("genes_from")
+    prep = next((st.get("details") or {} for st in reversed(run.info.get("steps") or [])
+                 if st.get("step") == "preprocessed"), {})
+    if prep.get("n_genes"):
+        bits.append(f'{esc(prep["n_genes"])} model genes')
+    if genes_from:
+        bits.append(f'genes from {esc(genes_from)}')
+    if run.info.get("note"):
+        bits.append(esc(run.info["note"]))
+    return " · ".join(bits)
+
+
+def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
+    m = g.metrics
+    ev = g.evaluation
+    state = _state(ev)
+    cm = _confusion(m["cm"], pos, neg) if m.get("cm") else ""
+    auc = _num(m.get("roc_auc"))
+    delta = auc - e.test_auc if not (math.isnan(auc) or math.isnan(e.test_auc)) else math.nan
+    lines = []
+    if not math.isnan(auc):
+        lines.append(f'AUC {_auc_ci(m)} · p {_p(m.get("auc_p"))}'
+                     + ("" if math.isnan(delta) else
+                        f' <span class="muted">({"+" if delta >= 0 else ""}{fmt(delta, 2)} vs ROSMAP test)</span>'))
+    if "log_loss" in m:
+        lines.append(f'bal. acc. {fmt(_num(m.get("balanced_accuracy")), 2)} · '
+                     f'MCC {fmt(_num(m.get("mcc")), 2)} · {_calibration(m)}')
+    wrong = m.get("wrong")
+    if wrong is not None:
+        label = lambda y: pos if y == 1 else neg  # noqa: E731
+        lines.append(f'misclassified ({len(wrong)}): ' + (", ".join(
+            f'{esc(sub)} <span class="muted">({esc(label(y))}, p={prob:.2f})</span>'
+            for sub, y, prob in wrong) or "none"))
+    if ev.info.get("note"):
+        lines.append(f'note: {esc(ev.info["note"])}')
+    lines.append(_cohort_run(g))
+    return (f'<div class="ct gen"><h4>{esc(g.dataset)} · {esc(e.cell_type)} {_badge(state, state)}</h4>'
+            f'{cm}' + "".join(f'<p class="small">{line}</p>' for line in lines)
+            + f'<p class="small muted">evaluation {esc(ev.evaluation_id)}</p></div>')
+
+
 def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
                   figures: bool) -> str:
     info = t.info
@@ -1060,9 +1193,12 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
         cm = _confusion(e.test["cm"], pos, neg) if e.test.get("cm") else ""
         src = (f'<span class="muted">predictions: {esc(e.prediction_file.name)}</span>'
                if e.prediction_file else '<span class="muted">no predictions file found</span>')
-        per_ct.append(f'<div class="ct"><h4>{esc(e.cell_type)}</h4>{cm}'
+        test = (f'<p class="small">test AUC {_auc_ci(e.test)} · {_calibration(e.test)}</p>'
+                if e.test.get("roc_auc") is not None else "")
+        per_ct.append(f'<div class="ct"><h4>{esc(e.cell_type)}</h4>{cm}{test}'
                       f'<p class="small">{esc(hp) or "<span class=muted>no hyperparameters logged</span>"}</p>'
                       f'<p class="small">{src}</p></div>')
+    gens = [_generalization_box(e, g, pos, neg) for e in es for g in e.gens]
     figs = ""
     if figures:
         started = t.settings.get("started_as") or ""
@@ -1075,7 +1211,9 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
     return (f'<article class="card" id="t-{esc(t.training_id)}">'
             f'<header><i class="swatch big" {_c(slot)}></i><h3>{esc(name)}</h3>'
             f'{_badge(t.model.upper())}{_badge(state, state)}</header>'
-            f'<dl>{dl}</dl><div class="cts">{"".join(per_ct)}</div>{figs}</article>')
+            f'<dl>{dl}</dl><div class="cts">{"".join(per_ct)}</div>'
+            + (f'<h4 class="sub">Generalisation</h4><div class="cts">{"".join(gens)}</div>' if gens else "")
+            + f'{figs}</article>')
 
 
 CSS = """
@@ -1163,6 +1301,7 @@ table.cm{border-collapse:collapse;font-size:12px;margin:6px 0}
 .cm th{font-weight:500;color:var(--text-2);padding:3px 8px;text-align:left}
 .cm td{text-align:center;padding:4px 14px;min-width:64px;border:1px solid var(--border);font-variant-numeric:tabular-nums}
 .cm td{background:color-mix(in srgb,var(--q2) var(--a),#ffffff);color:#191919}
+.card h4.sub{margin:18px 0 8px}
 .cm td b{display:block;font-weight:600;font-size:13px}.cm td span{display:block;font-size:11px;opacity:.8}
 .callout{background:var(--surface);border:1px dashed var(--border);border-radius:10px;padding:12px 16px;color:var(--text-2)}
 .callout.star{border-style:solid;color:var(--text);margin:8px 0}
@@ -1261,7 +1400,7 @@ unstable: with few subjects one or two patients move the AUC a lot.</p>
 <div class="charts">{''.join(rocs) or '<p class="callout">No predictions files found.</p>'}</div>
 
 <h2 id="generalization">Generalisation to other cohorts</h2>
-{generalization_section(entries, names)}
+{generalization_section(entries, names, pos, neg)}
 
 <h2 id="shap">SHAP: what the models use</h2>
 {shap_section(entries, names, pnames, pos, neg)}
