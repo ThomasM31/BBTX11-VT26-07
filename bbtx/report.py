@@ -1400,17 +1400,17 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .cts{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
 .ct .kicker{display:block;margin-top:8px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted-foreground)}
 .ct>h4:first-child{margin-top:8px}.ct .kicker+h4{margin-top:2px}
-.ct{background:var(--background);border-radius:10px;padding:4px 14px 10px;flex:1 1 300px;max-width:420px;min-width:0;overflow-wrap:anywhere}
+.ct{background:var(--background);border-radius:10px;padding:4px 14px 10px;flex:1 1 320px;max-width:440px;min-width:0;overflow-wrap:anywhere}
 .label{font-size:11px;font-weight:600;letter-spacing:.05em;color:var(--muted-foreground)}
 .badge{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;padding:2px 9px;border-radius:100px;background:var(--badge-draft-bg);color:var(--badge-draft-fg)}
 .badge.failed{background:var(--badge-rejected-bg);color:var(--badge-rejected-fg)}
 .badge.unfinished{background:var(--badge-pending-bg);color:var(--badge-pending-fg)}
 table.cm{border-collapse:collapse;font-size:12px;margin:6px 0}
 .cm th{font-weight:500;color:var(--muted-foreground);padding:3px 8px;text-align:left;white-space:nowrap}
-.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 10px;margin:8px 0;font-size:12.5px}.kv.pairs{grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr)}.kv dt{color:var(--muted-foreground)}.kv dd.wide{grid-column:span 3}.kv dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 10px;margin:8px 0;font-size:12.5px}.kv.pairs{grid-template-columns:repeat(4,max-content);column-gap:8px}.kv.pairs dd{padding-right:14px}.kv dt{color:var(--muted-foreground)}.kv dd.wide{grid-column:span 3}.kv dd{margin:0;font-variant-numeric:tabular-nums;white-space:nowrap}
 .kv-title{margin:10px 0 -2px;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted-foreground)}
 .file{font-size:11.5px;margin:8px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cm tr:first-child th+th{text-align:center;width:84px;max-width:84px;overflow:hidden;text-overflow:ellipsis}
+.cm tr:first-child th+th{text-align:center;width:84px;max-width:84px;padding:3px 2px;overflow:hidden;text-overflow:ellipsis}
 .cm td{text-align:center;padding:4px 6px;width:84px;min-width:84px;max-width:84px;height:46px;box-sizing:border-box;border:1px solid var(--border);font-variant-numeric:tabular-nums}
 .cm td{background:color-mix(in srgb,var(--q2) var(--a),#ffffff);color:#191919}
 .card h4.sub{margin:18px 0 8px}
