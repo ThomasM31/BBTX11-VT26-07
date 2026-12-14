@@ -842,8 +842,10 @@ def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) ->
         for ds in gen_datasets:
             r.append(cell(e, ds, _gen_auc(e, ds)))
         rows.append("<tr>" + "".join(r) + "</tr>")
-    ths = "".join(f'<th data-tip="{esc(tip)}">{esc(h)}</th>' if tip else f"<th>{esc(h)}</th>"
-                  for h, tip in zip(head, head_tips))
+    n_text = 4  # Training, Model, Preprocessing, Cell type; the rest are numbers, right-aligned
+    ths = "".join(f'<th{" class=num" if i >= n_text else ""}'
+                  + (f' data-tip="{esc(tip)}"' if tip else "") + f'>{esc(h)}</th>'
+                  for i, (h, tip) in enumerate(zip(head, head_tips)))
     return (f'<div class="table-wrap"><table class="metrics sortable"><thead><tr>{ths}</tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div>')
 
@@ -1354,6 +1356,7 @@ table.metrics{border-collapse:collapse;width:100%;font-size:13px}
 .metrics th{position:sticky;top:0;background:var(--card);text-align:left;font-weight:600;color:var(--muted-foreground);
 padding:10px 8px;border-bottom:1px solid var(--border);white-space:nowrap;cursor:pointer;user-select:none}
 .metrics th:hover{color:var(--foreground)}.metrics th.asc:after{content:" ▲"}.metrics th.desc:after{content:" ▼"}
+.metrics th.num{text-align:right}.metrics th.num.asc:after,.metrics th.num.desc:after{content:none}.metrics th.num.asc:before{content:"▲ "}.metrics th.num.desc:before{content:"▼ "}
 .metrics td:first-child{white-space:nowrap}
 .metrics td{padding:8px 8px;border-bottom:1px solid var(--border);vertical-align:top}
 .metrics tr:last-child td{border-bottom:0}.metrics tbody tr:hover{background:var(--secondary)}
