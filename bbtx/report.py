@@ -719,7 +719,8 @@ def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
 def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
                   figures: bool) -> str:
     info = t.info
-    created = info.get("created") or {}
+    created = info.get("created")
+    created = created if isinstance(created, dict) else {}
     state = _state(t)
     slot = es[0].color
     settings = {k: t.settings[k] for k in SETTING_KEYS if k in t.settings}
@@ -733,9 +734,13 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
     run_note = t.run.info.get("note")
     if run_note:
         rows.append(("run note", esc(run_note)))
-    for n in info.get("notes") or []:
-        rows.append(("note", f"{esc(n.get('text'))} <span class='muted'>"
-                             f"{esc(_when(n.get('time')))} {esc(n.get('user') or '')}</span>"))
+    notes = info.get("notes") or []
+    for n in [notes] if isinstance(notes, (str, dict)) else notes:
+        if isinstance(n, dict):  # {"time", "user", "text"} as add_note writes them
+            rows.append(("note", f"{esc(n.get('text'))} <span class='muted'>"
+                                 f"{esc(_when(n.get('time')))} {esc(n.get('user') or '')}</span>"))
+        elif n:  # older records keep notes as plain text
+            rows.append(("note", esc(n)))
     if settings:
         rows.append(("settings", " · ".join(f"{esc(k)} {esc(v)}" for k, v in settings.items())))
     if info.get("failures"):
