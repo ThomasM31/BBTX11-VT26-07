@@ -113,8 +113,19 @@ binn pipelines:
   theirs in the run, where the last training on that run wrote them.
 
 ### Generalisability (other cohorts)
-A BINN trained on ROSMAP is tested on another cohort (GSE157827) in two steps:
+A BINN trained on ROSMAP is tested on another cohort (GSE157827) in three steps. The
+first is done once per cohort, the other two for each training:
 
+0. **[annotate_generalize.ipynb](preprocessing/annotate_generalize.ipynb)**: the cohort
+   is not annotated by cell type, so its cells are labelled by transfer from ROSMAP
+   (CellTypist, [annotate.py](preprocessing/annotate.py)). It writes one raw file per
+   cell type to `datasets/gse157827/raw/`, named like the ROSMAP ones
+   (`Ast_combined.h5ad`, `Inh_Exc_combined.h5ad`, `all_cells_combined.h5ad`, ...).
+   `all_cells_combined` holds only cells assigned a ROSMAP cell type, so endothelial
+   cells (not in the ROSMAP data) and ambiguous cells are left out. The annotation itself
+   (labels per cell, model, marker dotplots) is a run in
+   `datasets/gse157827/runs/annotation/default/`, and every file names that run in
+   `uns['annotation']`. It refuses to replace existing files unless `OVERWRITE = True`.
 1. **[preprocess_generalize.ipynb](preprocessing/preprocess_generalize.ipynb)** preprocesses the
    cohort *for the genes of one ROSMAP model*. It starts a run in
    `datasets/gse157827/runs/generalize_<variant>/<params>/`, named after the ROSMAP
@@ -130,8 +141,9 @@ A BINN trained on ROSMAP is tested on another cohort (GSE157827) in two steps:
        Set `TRAINING_ID` to pick it.
    - **Missing genes:** genes the cohort lacks are set to 0, the average after
      standardization. `processed/<CELL_TYPE>_genes.csv` lists which genes were found.
-   - **Cell type:** the cohort is not annotated by cell type, so only the
-     `all_cells_combined` model can be tested on it.
+   - **Cell types:** every cell type the training has a model for (or `CELL_TYPES`),
+     each from its file in `raw/`. `run.json` records which annotation run made them.
+     `min_cells_per_subject` applies per cell type, so a rare type can have fewer subjects.
    - **Standardization:** on the cohort's own subjects.
 2. **[binn_generalize.ipynb](binn/binn_generalize.ipynb)** tests the training on it.
    This works for every training notebook: CV, nested CV, and nested CV with HVG

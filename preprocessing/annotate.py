@@ -186,3 +186,45 @@ def marker_dotplot(adata: ad.AnnData, labels: pd.Series, save_to: Path) -> None:
     dp = sc.pl.dotplot(q, markers, groupby="cell_type", standard_scale="var",
                        show=False, return_fig=True)
     dp.savefig(save_to, bbox_inches="tight")
+
+
+def expresses_all(adata: ad.AnnData, genes: list[str]) -> np.ndarray:
+    """Cells with at least one count of every gene in ``genes`` (False for all cells if
+    a gene is missing): e.g. ``["CLDN5", "FLT1"]`` for endothelial-like cells."""
+    if not all(g in adata.var_names for g in genes):
+        return np.zeros(adata.n_obs, dtype=bool)
+    X = adata[:, genes].X
+    X = X.toarray() if hasattr(X, "toarray") else np.asarray(X)
+    return (X > 0).all(axis=1)
+
+
+def write_cell_type_files(adata: ad.AnnData, annotation: pd.DataFrame, raw_dir: Path,
+                          groups: dict[str, list[str] | None], provenance: dict,
+                          overwrite: bool = False) -> dict[str, int]:
+    """Write one raw-count file per group of major cell types to ``raw_dir``, named like
+    the ROSMAP ones: ``{"Ast_combined": ["Ast"], "Inh_Exc_combined": ["Inh", "Exc"],
+    "all_cells_combined": None}``; None = every assigned cell (no ``Unassigned``).
+
+    The cells get ``obs['major_cell_type']`` and ``obs['annotation_confidence']``;
+    ``provenance`` (e.g. the annotation run) is stored in ``uns['annotation']``.
+    Returns the number of cells per file."""
+    files = {name: raw_dir / f"{name}.h5ad" for name in groups}
+    existing = [f.name for f in files.values() if f.exists()]
+    if existing and not overwrite:
+        raise FileExistsError(f"Already in {raw_dir}: {', '.join(existing)}. "
+                              "Set OVERWRITE = True to replace them.")
+    labels = annotation["cell_type"].reindex(adata.obs_names)
+    assigned = (labels != UNASSIGNED).to_numpy()
+    n_cells = {}
+    for name, majors in groups.items():
+        keep = assigned if majors is None else labels.isin(majors).to_numpy()
+        part = adata[keep].copy()
+        part.obs["major_cell_type"] = labels[keep].to_numpy()
+        part.obs["annotation_confidence"] = annotation["confidence"].reindex(
+            part.obs_names).to_numpy()
+        part.uns["annotation"] = provenance
+        part.write_h5ad(files[name], compression="gzip")
+        n_cells[name] = int(part.n_obs)
+        print(f"{files[name].name}: {part.n_obs} cells")
+        del part
+    return n_cells
