@@ -134,6 +134,11 @@ def _state(rec) -> str:
     return "failed" if info.get("failures") else "unfinished"
 
 
+def _state_badge(state: str) -> str:
+    """Only flag what is not done: finished is the normal case and gets no badge."""
+    return "" if state == "finished" else _badge(state, state)
+
+
 def _find_predictions(folder: Path, model: str, cell_type: str, started_as: str | None
                       ) -> Path | None:
     """``[<started_as>_]<model>_test_results_<cell_type>[_<params>].csv``."""
@@ -372,7 +377,7 @@ def _auc_axis(svg: Svg, x0: float, w: float, y_top: float, y_bottom: float,
 def score_chart(entries: list[Entry], names: dict) -> str:
     """Per training: fold scores, CV mean ± sd, held-out test AUC, external AUC."""
     row, left, right, top = 34, 210, 30, 12
-    w_plot = 560
+    w_plot = 400
     height = top + row * len(entries) + 48
     svg = Svg(left + w_plot + right, height, "Cross-validation and test ROC AUC per training")
     x = lambda v: left + v * w_plot  # noqa: E731
@@ -460,7 +465,7 @@ def series_legend(entries: list[Entry], names: dict, value=None) -> str:
 
 def bar_chart(rows: list[tuple[str, float, float, str]], label: str, value_title: str) -> str:
     """Horizontal bars: (name, value, direction -1..1 or nan, tooltip)."""
-    row, left, w_plot, right = 22, 300, 300, 70
+    row, left, w_plot, right = 22, 290, 210, 60
     svg = Svg(left + w_plot + right, row * len(rows) + 30, label)
     top = max((r[1] for r in rows), default=1) or 1
     for i, (name, value, direction, tip) in enumerate(rows):
@@ -641,7 +646,7 @@ def sankey_chart(df: pd.DataFrame, pnames: dict, pos: str, label: str,
     if nodes.empty:
         return ""
     layers = sorted(nodes["layer"].unique())
-    width, top, bottom, node_w, pad = 1100, 26, 8, 12, 14
+    width, top, bottom, node_w, pad = 1500, 26, 8, 12, 14
     tallest = int(nodes.groupby("layer").size().max())
     height = top + bottom + max(360, tallest * 40)
     col_total = nodes.groupby("layer")["value"].sum().max() or 1
@@ -712,7 +717,7 @@ def sankey_chart(df: pd.DataFrame, pnames: dict, pos: str, label: str,
                 f'height="{h:.1f}" rx="2" data-tip="{esc(tip)}"/>')
         if r.layer == last:
             continue  # named in the column title
-        short = full if len(full) <= 30 else full[:28] + "…"
+        short = full if len(full) <= 40 else full[:38] + "…"
         svg.add(f'<text class="sk-label" x="{x + node_w + 4:.1f}" y="{y + h / 2 + 4:.1f}">'
                 f'<title>{esc(full)}</title>{esc(short)}</text>')
     return str(svg)
@@ -933,7 +938,7 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
                 f'<td class="num">{fmt(_num(g.metrics.get("mcc")))}</td>'
                 f'<td class="num">{fmt(_num(g.metrics.get("log_loss")), 2)}</td>'
                 f'<td class="num">{fmt(g.metrics.get("n"))}</td>'
-                f'<td>{_badge(_state(g.evaluation), _state(g.evaluation))} '
+                f'<td>{_state_badge(_state(g.evaluation))} '
                 f'<a href="#t-{esc(e.training.training_id)}" class="muted">{esc(g.evaluation.evaluation_id)}</a></td></tr>')
     if not rows:
         return ('<p class="callout">No generalisation evaluations are recorded for these trainings '
@@ -995,10 +1000,10 @@ def shap_section(entries: list[Entry], names: dict, pnames: dict, pos: str, neg:
                          f"{pnames.get(r.node, r.node)} ({r.node}), layer {layer}: "
                          f"SHAP weight {fmt(r.weight)}")
                         for r in top.itertuples()]
-                parts.append(f'<h4>Layer {layer}: top {len(rows)} pathways</h4>'
+                parts.append(f'<div><h4>Layer {layer}: top {len(rows)} pathways</h4>'
                              + bar_chart(rows, f"Top pathways in layer {layer}, {name}",
-                                         "|SHAP weight|"))
-            out.append("<div>" + "".join(parts) + "</div>")
+                                         "|SHAP weight|") + "</div>")
+            out.append("".join(parts))
         out.append("</div>")
         if e.layered is not None:
             chart = sankey_chart(e.layered, pnames, pos, f"SHAP flow through the network, {name}")
@@ -1150,7 +1155,7 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
     if ev.info.get("note"):
         lines.append(f'note: {esc(ev.info["note"])}')
     lines.append(_cohort_run(g))
-    return (f'<div class="ct gen"><h4>{esc(g.dataset)} · {esc(e.cell_type)} {_badge(state, state)}</h4>'
+    return (f'<div class="ct gen"><h4>{esc(g.dataset)} · {esc(e.cell_type)} {_state_badge(state)}</h4>'
             f'{cm}' + "".join(f'<p class="small">{line}</p>' for line in lines)
             + f'<p class="small muted">evaluation {esc(ev.evaluation_id)}</p></div>')
 
@@ -1208,9 +1213,10 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
         if curves:
             figs = ("<details><summary>Training curves</summary><div class='figs'>"
                     + "".join(_figure(f) for f in curves) + "</div></details>")
-    return (f'<article class="card" id="t-{esc(t.training_id)}">'
+    wide = len(per_ct) + len(gens) > 3  # many boxes: let the card take the full row
+    return (f'<article class="card{" wide" if wide else ""}" id="t-{esc(t.training_id)}">'
             f'<header><i class="swatch big" {_c(slot)}></i><h3>{esc(name)}</h3>'
-            f'{_badge(t.model.upper())}{_badge(state, state)}</header>'
+            f'{_badge(t.model.upper())}{_state_badge(state)}</header>'
             f'<dl>{dl}</dl><div class="cts">{"".join(per_ct)}</div>'
             + (f'<h4 class="sub">Generalisation</h4><div class="cts">{"".join(gens)}</div>' if gens else "")
             + f'{figs}</article>')
@@ -1235,7 +1241,8 @@ CSS = """
 --q0:#0e3d7e;--q1:#1757ac;--q2:#2370cd;--q3:#519ced;--q4:#84b9f3;--q5:#b6d5f8;--q6:#cce3fd;--good:#0aac23;--bad:#eb6263;--qt-strong:#ffffff;--qt-dark:#191919}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:1180px;margin:0 auto;padding:32px 24px 80px}
+main{max-width:1760px;margin:0 auto;padding:32px 32px 80px}
+main p,.legend,.callout{max-width:1100px}
 h1{font-size:28px;margin:0 0 4px;letter-spacing:-.01em}h2{font-size:20px;margin:44px 0 12px}
 h3{font-size:16px;margin:22px 0 8px;display:flex;align-items:center;gap:8px}h4{font-size:13px;margin:14px 0 6px;color:var(--text-2);font-weight:600}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
@@ -1262,8 +1269,8 @@ td.best{font-weight:700}td.best:before{content:"● ";color:var(--good);font-siz
 .swatch.big{width:14px;height:14px;margin:0}.swatch.pos{background:var(--pos)}.swatch.neg{background:var(--neg)}.swatch.neu{background:var(--neu)}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;margin:8px 0;align-items:center}
 .legend span{display:inline-flex;align-items:center;gap:4px}.legend svg{overflow:visible}
-.charts{display:flex;flex-wrap:wrap;gap:12px 28px}.charts>div{flex:0 1 auto;min-width:0;max-width:100%}
-.charts .legend{max-width:620px}
+.charts{display:grid;gap:14px 28px;align-items:start}.charts>div{min-width:0}.charts.perf{grid-template-columns:repeat(auto-fill,minmax(min(600px,100%),1fr))}.charts.rocs{grid-template-columns:repeat(auto-fill,minmax(min(330px,100%),1fr))}
+.charts .legend{font-size:12px}
 svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .grid{stroke:var(--border);stroke-width:1}.chance{stroke:var(--text-2);stroke-width:1;stroke-dasharray:4 4}
 .tick{fill:var(--text-2);font-size:11px}.axis-title{fill:var(--text-2);font-size:12px}
@@ -1279,7 +1286,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .bar.pos{fill:var(--pos)}.bar.neg{fill:var(--neg)}.bar.neu{fill:var(--neu)}.bar.neu-strong{fill:var(--q2)}
 .track{fill:var(--surface-2)}.sep{stroke:var(--border)}.strong{font-weight:600}.callout.star b{font-weight:650}
 .sk-link{fill-opacity:.38}.sk-link:hover{fill-opacity:.75}.sk-link.pos,.sk-node.pos{fill:var(--pos)}.sk-link.neg,.sk-node.neg{fill:var(--neg)}.sk-link.neu,.sk-node.neu{fill:var(--neu)}
-.sankey{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px}.sankey svg{min-width:820px;width:100%;height:auto}
+.sankey{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px}.sankey svg{min-width:900px;width:100%;max-width:1500px;height:auto;display:block}
 .sk-node{stroke:var(--surface);stroke-width:1}.sk-label{fill:var(--text);font-size:11px;paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round;pointer-events:none}
 .cell.empty{fill:var(--surface-2)}
 .cell.q0{fill:var(--q0)}.cell.q1{fill:var(--q1)}.cell.q2{fill:var(--q2)}.cell.q3{fill:var(--q3)}.cell.q4{fill:var(--q4)}.cell.q5{fill:var(--q5)}.cell.q6{fill:var(--q6)}
@@ -1287,8 +1294,8 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .cell-text.q0,.cell-text.q1,.cell-text.q2{fill:var(--qt-strong)}
 .cell-text.plain{fill:var(--text)}.cell-outline{fill:transparent;stroke-width:2}.cell-outline.none{stroke:var(--border)}.cell-outline.q0{stroke:var(--q0)}.cell-outline.q1{stroke:var(--q1)}.cell-outline.q2{stroke:var(--q2)}.cell-outline.q3{stroke:var(--q3)}.cell-outline.q4{stroke:var(--q4)}.cell-outline.q5{stroke:var(--q5)}.cell-outline.q6{stroke:var(--q6)}
 [data-tip]{cursor:default}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(520px,1fr));gap:8px 28px}
-.cards{display:grid;gap:14px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(520px,100%),1fr));gap:8px 28px;align-items:start}
+.cards{display:grid;gap:14px;align-items:start;grid-template-columns:repeat(auto-fill,minmax(min(620px,100%),1fr))}.card.wide{grid-column:1/-1}
 .card header{display:flex;align-items:center;gap:10px;margin-bottom:8px}.card h3{margin:0}
 .card dl{display:grid;grid-template-columns:90px 1fr;gap:3px 12px;margin:0;font-size:13.5px}
 .card dt{color:var(--text-2)}.card dd{margin:0}
@@ -1394,10 +1401,10 @@ one is needed). ● marks the best value per cell type. Click a column to sort; 
 <p class="muted">A wide spread between folds, or a test score far from the CV mean, means the estimate is
 unstable: with few subjects one or two patients move the AUC a lot.</p>
 {score_legend(bool(gen_datasets))}{series_legend(entries, names)}
-<div class="charts">{''.join(perf)}</div>
+<div class="charts perf">{''.join(perf)}</div>
 
 <h2 id="roc">ROC curves on the held-out test set</h2>
-<div class="charts">{''.join(rocs) or '<p class="callout">No predictions files found.</p>'}</div>
+<div class="charts rocs">{''.join(rocs) or '<p class="callout">No predictions files found.</p>'}</div>
 
 <h2 id="generalization">Generalisation to other cohorts</h2>
 {generalization_section(entries, names, pos, neg)}
