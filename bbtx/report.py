@@ -50,7 +50,7 @@ SANKEY_TOP = 8  # nodes per layer in the Sankey; the rest merge into "other"
 HEATMAP_ROWS = 20
 N_RESAMPLE = 2000  # bootstrap / permutation draws for AUC confidence intervals and p-values
 TOP_K = 20  # size of the top sets compared between trainings (Jaccard overlap)
-RANK_DEPTH = 50  # ranks deeper than this show as "not in top"
+RANK_DEPTH = {"genes": 75, "pathways": 50}  # ranks deeper than this show as "not in top"
 
 CV_KEYS = [  # (mean key, std key, fold-scores key, label) as logged by the pipelines
     ("nested_cv_mean", "nested_cv_std", "outer_scores", "nested CV"),
@@ -483,14 +483,14 @@ def bar_chart(rows: list[tuple[str, float, float, str]], label: str, value_title
 
 
 def _rank_cell(svg: Svg, x0: float, y: float, w: float, h: float, r: float, tip: str,
-               text: str, outline: bool = False) -> None:
-    if outline and (math.isinf(r) or r > RANK_DEPTH):
+               text: str, depth: int, outline: bool = False) -> None:
+    if outline and (math.isinf(r) or r > depth):
         svg.add(f'<rect class="cell-outline none" x="{x0 + 2}" y="{y + 2}" width="{w - 4}" '
                 f'height="{h - 4}" rx="3" data-tip="{esc(tip)}"/>')
         svg.add(f'<text class="cell-text plain" x="{x0 + w / 2}" y="{y + 15}" '
                 f'text-anchor="middle">{esc(text)}</text>')
         return
-    if math.isinf(r) or r > RANK_DEPTH:
+    if math.isinf(r) or r > depth:
         svg.add(f'<rect class="cell empty" x="{x0 + 1}" y="{y + 1}" width="{w - 2}" '
                 f'height="{h - 2}" rx="3" data-tip="{esc(tip)}"/>')
         return
@@ -508,11 +508,11 @@ def _rank_cell(svg: Svg, x0: float, y: float, w: float, h: float, r: float, tip:
 
 
 def rank_heatmap(entries: list[Entry], names: dict, ranks: dict[str, pd.Series],
-                 rows: list["Consensus"], label: str) -> str:
+                 rows: list["Consensus"], label: str, depth: int) -> str:
     """Rows: genes / pathways; columns: trainings; cell: rank within that training.
 
     Two summary columns on the right: the median rank over the trainings and in how many
-    of them the row is in the top RANK_DEPTH. The first row (the overall top) gets a star.
+    of them the row is in the top `depth`. The first row (the overall top) gets a star.
     """
     cell_w, cell_h, left, top, gap, bar_w = 64, 22, 300, 150, 18, 90
     n = len(entries)
@@ -523,7 +523,7 @@ def rank_heatmap(entries: list[Entry], names: dict, ranks: dict[str, pd.Series],
         col = f"{names[e.training.training_id]} · {e.cell_type}"
         svg.add(f'<text class="col-label" transform="translate({cx:.1f} {top - 8}) rotate(-35)">'
                 f'<title>{esc(col)}</title>{esc(col if len(col) <= 44 else col[:42] + "…")}</text>')
-    for x, text in ((sx + cell_w / 2, "median rank"), (sx + cell_w + 8 + bar_w / 2, f"in top {RANK_DEPTH}")):
+    for x, text in ((sx + cell_w / 2, "median rank"), (sx + cell_w + 8 + bar_w / 2, f"in top {depth}")):
         svg.add(f'<text class="col-label strong" transform="translate({x:.1f} {top - 8}) rotate(-35)">'
                 f'{esc(text)}</text>')
     svg.add(f'<line class="sep" x1="{sx - gap / 2}" x2="{sx - gap / 2}" y1="{top - 4}" '
@@ -540,16 +540,16 @@ def rank_heatmap(entries: list[Entry], names: dict, ranks: dict[str, pd.Series],
             col = f"{names[e.training.training_id]} · {e.cell_type}"
             tip = f"{shown} · {col}: " + ("not in this model" if r is None else f"rank {r}")
             _rank_cell(svg, left + j * cell_w, y, cell_w, cell_h,
-                       math.inf if r is None else r, tip, str(r))
+                       math.inf if r is None else r, tip, str(r), depth)
         med = row.median
-        med_text = f">{RANK_DEPTH}" if med > RANK_DEPTH else f"{med:g}"
+        med_text = f">{depth}" if med > depth else f"{med:g}"
         _rank_cell(svg, sx, y, cell_w, cell_h, med,
-                   f"{shown}: median rank {med_text} over {n} trainings", med_text, outline=True)
+                   f"{shown}: median rank {med_text} over {n} trainings", med_text, depth, outline=True)
         bw = bar_w * row.hits / n
         svg.add(f'<rect class="track" x="{sx + cell_w + 8}" y="{y + 7}" width="{bar_w}" height="8" rx="4"/>')
         if bw:
             svg.add(f'<rect class="bar neu-strong" x="{sx + cell_w + 8}" y="{y + 7}" width="{bw:.1f}" '
-                    f'height="8" rx="4" data-tip="{esc(shown)}: in the top {RANK_DEPTH} of '
+                    f'height="8" rx="4" data-tip="{esc(shown)}: in the top {depth} of '
                     f'{row.hits} of {n} trainings"/>')
         svg.add(f'<text class="value" x="{sx + cell_w + 8 + bar_w + 6}" y="{y + 15}">'
                 f'{row.hits}/{n}</text>')
@@ -966,54 +966,69 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
             'intervals mean the models cannot be ranked on this cohort.</p>' + "".join(notes))
 
 
+def _shap_legend(pos: str, neg: str) -> str:
+    return (f'<div class="legend"><span><i class="swatch pos"></i>higher expression → {esc(pos)}</span>'
+            f'<span><i class="swatch neg"></i>higher expression → {esc(neg)}</span>'
+            '<span><i class="swatch neu"></i>no clear direction</span></div>')
+
+
+def shap_entry(e: Entry, name: str, pnames: dict, pos: str) -> str:
+    """One training x cell type: top genes, top pathways per layer and the Sankey."""
+    out = ['<div class="grid2">']
+    if e.gene_shap is not None:
+        top = e.gene_shap.head(TOP_GENES)
+        rows = [(r.gene, r.importance, _num(r.direction),
+                 f"{r.gene}: mean |SHAP| {fmt(r.importance)}"
+                 + ("" if math.isnan(_num(r.direction)) else
+                    f", corr(expression, SHAP) {fmt(r.direction, 2)}"))
+                for r in top.itertuples()]
+        out.append(f'<div><h4>Top {len(rows)} genes</h4>'
+                   f'{bar_chart(rows, f"Top genes by mean absolute SHAP, {name}", "mean |SHAP|")}</div>')
+    if e.pathway_shap is not None:
+        for layer, grp in e.pathway_shap.groupby("layer"):
+            top = grp.head(TOP_PATHWAYS)
+            rows = [(pnames.get(r.node, r.node), r.importance, float(np.sign(r.weight)),
+                     f"{pnames.get(r.node, r.node)} ({r.node}), layer {layer}: "
+                     f"SHAP weight {fmt(r.weight)}")
+                    for r in top.itertuples()]
+            out.append(f'<div><h4>Layer {layer}: top {len(rows)} pathways</h4>'
+                       + bar_chart(rows, f"Top pathways in layer {layer}, {name}",
+                                   "|SHAP weight|") + "</div>")
+    out.append("</div>")
+    if e.layered is not None:
+        chart = sankey_chart(e.layered, pnames, pos, f"SHAP flow through the network, {name}")
+        if chart:
+            out.append(f'<h4>Flow through the network: top {SANKEY_TOP} nodes per layer</h4>'
+                       f'<p class="muted small">Band width: share of each layer\'s |SHAP '
+                       f'weight|; colour: sign of the source node\'s weight (grey = the '
+                       f'other nodes of that layer merged). Hover for names and values.</p>'
+                       f'<div class="sankey">{chart}</div>')
+    return "".join(out)
+
+
+def _has_shap(e: Entry) -> bool:
+    return e.gene_shap is not None or e.pathway_shap is not None
+
+
 def shap_section(entries: list[Entry], names: dict, pnames: dict, pos: str, neg: str) -> str:
-    with_shap = [e for e in entries if e.gene_shap is not None or e.pathway_shap is not None]
+    with_shap = [e for e in entries if _has_shap(e)]
     if not with_shap:
         return ('<p class="callout">None of these trainings has SHAP values yet. Run '
                 '<code>python shap_analysis/shap_pipeline.py --training TRAINING_ID</code> '
                 'and regenerate the report.</p>')
-    out = [f'<div class="legend"><span><i class="swatch pos"></i>higher expression → {esc(pos)}</span>'
-           f'<span><i class="swatch neg"></i>higher expression → {esc(neg)}</span>'
-           '<span><i class="swatch neu"></i>no clear direction</span></div>'
-           '<p class="muted">Genes: mean |SHAP| over the test subjects; colour from the '
-           'correlation between a gene\'s expression and its SHAP value. Pathways: layer-wise '
-           f'SHAP weight of each BINN node; colour is its sign (positive → {esc(pos)}).</p>']
-
-    for e in with_shap:
-        name = names[e.training.training_id]
-        out.append(f'<h3><i class="swatch" {_c(e.color)}></i>{esc(name)} · {esc(e.cell_type)}</h3>'
-                   '<div class="grid2">')
-        if e.gene_shap is not None:
-            top = e.gene_shap.head(TOP_GENES)
-            rows = [(r.gene, r.importance, _num(r.direction),
-                     f"{r.gene}: mean |SHAP| {fmt(r.importance)}"
-                     + ("" if math.isnan(_num(r.direction)) else
-                        f", corr(expression, SHAP) {fmt(r.direction, 2)}"))
-                    for r in top.itertuples()]
-            out.append(f'<div><h4>Top {len(rows)} genes</h4>'
-                       f'{bar_chart(rows, f"Top genes by mean absolute SHAP, {name}", "mean |SHAP|")}</div>')
-        if e.pathway_shap is not None:
-            parts = []
-            for layer, grp in e.pathway_shap.groupby("layer"):
-                top = grp.head(TOP_PATHWAYS)
-                rows = [(pnames.get(r.node, r.node), r.importance, float(np.sign(r.weight)),
-                         f"{pnames.get(r.node, r.node)} ({r.node}), layer {layer}: "
-                         f"SHAP weight {fmt(r.weight)}")
-                        for r in top.itertuples()]
-                parts.append(f'<div><h4>Layer {layer}: top {len(rows)} pathways</h4>'
-                             + bar_chart(rows, f"Top pathways in layer {layer}, {name}",
-                                         "|SHAP weight|") + "</div>")
-            out.append("".join(parts))
-        out.append("</div>")
-        if e.layered is not None:
-            chart = sankey_chart(e.layered, pnames, pos, f"SHAP flow through the network, {name}")
-            if chart:
-                out.append(f'<h4>Flow through the network: top {SANKEY_TOP} nodes per layer</h4>'
-                           f'<p class="muted small">Band width: share of each layer\'s |SHAP '
-                           f'weight|; colour: sign of the source node\'s weight (grey = the '
-                           f'other nodes of that layer merged). Hover for names and values.</p>'
-                           f'<div class="sankey">{chart}</div>')
-
+    ids = list(dict.fromkeys(e.training.training_id for e in with_shap))
+    links = ", ".join(f'<a href="#shap-{esc(t)}">{esc(names[t])}</a>' for t in ids)
+    compared = sum(e.gene_shap is not None for e in with_shap) >= 2 or \
+        sum(e.pathway_shap is not None for e in with_shap) >= 2
+    out = [f'<p class="muted">Which genes and pathways the models rely on, and how far they agree. '
+           f'Genes are ranked by mean |SHAP| over the test subjects; pathways by the |SHAP weight| '
+           f'of each BINN node, all layers together. '
+           f'SHAP values exist for {len(with_shap)} training × cell type result'
+           f'{"s" if len(with_shap) != 1 else ""}; each one\'s top genes, pathways and network '
+           f'flow are in its card under Trainings: {links}.</p>']
+    if not compared:
+        out.append('<p class="callout">Comparing trainings needs SHAP values for at least two of '
+                   'them.</p>')
     out.append(_shap_comparison(with_shap, names, pnames))
     return "".join(out)
 
@@ -1025,19 +1040,19 @@ class Consensus:
     key: str
     name: str
     median: float   # median rank, inf where missing in most trainings
-    hits: int       # trainings with it in the top RANK_DEPTH
+    hits: int       # trainings with it in the top RANK_DEPTH[kind]
     in_top_k: int   # trainings with it in the top TOP_K
     score: float    # mean reciprocal rank, the last tie-break
 
 
-def consensus(ranks: list[pd.Series], pnames: dict) -> list[Consensus]:
-    """Every gene / pathway in some training's top RANK_DEPTH, most consistent first."""
-    keys = dict.fromkeys(k for r in ranks for k in r.index[:RANK_DEPTH])
+def consensus(ranks: list[pd.Series], pnames: dict, depth: int) -> list[Consensus]:
+    """Every gene / pathway in some training's top `depth`, most consistent first."""
+    keys = dict.fromkeys(k for r in ranks for k in r.index[:depth])
     out = []
     for k in keys:
         rs = [float(r[k]) if k in r.index else math.inf for r in ranks]
         out.append(Consensus(k, pnames.get(k, k), float(np.median(rs)),
-                             sum(x <= RANK_DEPTH for x in rs), sum(x <= TOP_K for x in rs),
+                             sum(x <= depth for x in rs), sum(x <= TOP_K for x in rs),
                              float(np.mean([1 / x for x in rs]))))
     return sorted(out, key=lambda c: (c.median, -c.hits, -c.score))
 
@@ -1081,7 +1096,8 @@ def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
             r = pd.Series(np.arange(1, len(df) + 1), index=df[key_col].to_numpy())
             ranks[_entry_key(e)] = r[~r.index.duplicated()]
         series = [ranks[_entry_key(e)] for e in es]
-        cs = consensus(series, pnames)
+        depth = RANK_DEPTH[kind]
+        cs = consensus(series, pnames, depth)
         n = len(es)
         top_sets = [set(r.index[:TOP_K]) for r in series]
         pairs = [len(a & b) / len(a | b) for i, a in enumerate(top_sets)
@@ -1089,20 +1105,20 @@ def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
         best = cs[0] if cs and cs[0].hits else None
         star = ""
         if best:
-            med = f">{RANK_DEPTH}" if best.median > RANK_DEPTH else f"{best.median:g}"
+            med = f">{depth}" if best.median > depth else f"{best.median:g}"
             ident = "" if best.name == best.key else f" <code>{esc(best.key)}</code>"
             star = (f'<p class="callout star">★ Overall top {kind[:-1]}: <b>{esc(best.name)}</b>{ident}. '
-                    f'Median rank {med} over {n} trainings; in the top {RANK_DEPTH} of '
+                    f'Median rank {med} over {n} trainings; in the top {depth} of '
                     f'{best.hits} of them ({best.hits / n:.0%}) and the top {TOP_K} of '
                     f'{best.in_top_k}.</p>')
         html_parts.append(
             f'<h3>{kind.capitalize()} across trainings</h3>' + star
             + f'<p class="muted">Rank of each {kind[:-1]} within each training (1 = most important; '
-            f'empty = below rank {RANK_DEPTH} or not in that model). Right: the median rank over '
+            f'empty = below rank {depth} or not in that model). Right: the median rank over '
             f'the trainings (a missing rank counts as worst) and in how many of them the {kind[:-1]} '
-            f'is in the top {RANK_DEPTH}. Rows are sorted by median rank, then by that count. '
+            f'is in the top {depth}. Rows are sorted by median rank, then by that count. '
             + _shared_text(cs, n, kind) + '</p>'
-            + rank_heatmap(es, names, ranks, cs[:HEATMAP_ROWS], f"Rank of top {kind} across trainings")
+            + rank_heatmap(es, names, ranks, cs[:HEATMAP_ROWS], f"Rank of top {kind} across trainings", depth)
             + f'<h4>Overlap of the top {TOP_K} {kind}</h4>'
             f'<p class="muted">Jaccard index of each pair\'s top-{TOP_K} sets: shared {kind} '
             f'divided by all {kind} in either set (1 = same set, 0 = nothing shared). '
@@ -1161,7 +1177,7 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
 
 
 def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
-                  figures: bool) -> str:
+                  figures: bool, pnames: dict) -> str:
     info = t.info
     created = info.get("created")
     created = created if isinstance(created, dict) else {}
@@ -1213,13 +1229,23 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
         if curves:
             figs = ("<details><summary>Training curves</summary><div class='figs'>"
                     + "".join(_figure(f) for f in curves) + "</div></details>")
-    wide = len(per_ct) + len(gens) > 3  # many boxes: let the card take the full row
+    shap_es = [e for e in es if _has_shap(e)]
+    shap = ""
+    if shap_es:
+        shap = (f'<h4 class="sub" id="shap-{esc(t.training_id)}">SHAP</h4>' + _shap_legend(pos, neg)
+                + '<p class="muted small">Genes: mean |SHAP| over the test subjects; colour from the '
+                'correlation between a gene\'s expression and its SHAP value. Pathways: layer-wise '
+                f'SHAP weight of each BINN node; colour is its sign (positive → {esc(pos)}).</p>'
+                + "".join((f'<h4 class="ct-title">{esc(e.cell_type)}</h4>' if len(es) > 1 else "")
+                          + shap_entry(e, f"{name} · {e.cell_type}", pnames, pos) for e in shap_es))
+    # many boxes or SHAP charts: let the card take the full row
+    wide = len(per_ct) + len(gens) > 3 or bool(shap_es)
     return (f'<article class="card{" wide" if wide else ""}" id="t-{esc(t.training_id)}">'
             f'<header><i class="swatch big" {_c(slot)}></i><h3>{esc(name)}</h3>'
             f'{_badge(t.model.upper())}{_state_badge(state)}</header>'
             f'<dl>{dl}</dl><div class="cts">{"".join(per_ct)}</div>'
             + (f'<h4 class="sub">Generalisation</h4><div class="cts">{"".join(gens)}</div>' if gens else "")
-            + f'{figs}</article>')
+            + shap + f'{figs}</article>')
 
 
 CSS = """
@@ -1250,6 +1276,8 @@ code{font:12px ui-monospace,Consolas,monospace;background:var(--surface-2);paddi
 .muted{color:var(--text-2)}.small{font-size:12.5px;margin:4px 0}
 nav{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0 8px;font-size:14px}
 .panel,.card,.summary{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px 20px}
+.card{border:none}
+.card h4.ct-title{margin:20px 0 4px;font-size:15px;border-top:1px solid var(--border);padding-top:14px}
 .summary h2{margin-top:0}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:20px 0}
 .tile{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
@@ -1372,12 +1400,12 @@ def render(project: Project, entries: list[Entry], *, title: str, summary: Path 
                         f'{series_legend(es, names, lambda e: "AUC " + fmt(e.test["roc_auc"]))}</div>')
 
     cards = "".join(training_card(t, [e for e in entries if e.training is t], names[t.training_id],
-                                  pos, neg, figures) for t in trainings)
+                                  pos, neg, figures, pnames) for t in trainings)
     now = provenance.now()
     git = (provenance.context().get("git") or {})
     sections = [("summary", "Takeaways"), ("metrics", "Metrics"), ("performance", "CV vs test"),
-                ("roc", "ROC curves"), ("generalization", "Generalisation"), ("shap", "SHAP"),
-                ("trainings", "Trainings")]
+                ("roc", "ROC curves"), ("generalization", "Generalisation"), ("trainings", "Trainings"),
+                ("shap", "SHAP")]
     nav = "".join(f'<a href="#{k}">{v}</a>' for k, v in sections if k != "summary" or summary)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1409,11 +1437,11 @@ unstable: with few subjects one or two patients move the AUC a lot.</p>
 <h2 id="generalization">Generalisation to other cohorts</h2>
 {generalization_section(entries, names, pos, neg)}
 
-<h2 id="shap">SHAP: what the models use</h2>
-{shap_section(entries, names, pnames, pos, neg)}
-
 <h2 id="trainings">Trainings</h2>
 <div class="cards">{cards}</div>
+
+<h2 id="shap">SHAP: what the models agree on</h2>
+{shap_section(entries, names, pnames, pos, neg)}
 <footer>Made with <code>python -m bbtx.report</code> from the run records under
 <code>datasets/{esc(project.dataset)}/runs</code>. Every number comes from the training.json / evaluation.json
 records and the saved predictions and SHAP files.</footer>
