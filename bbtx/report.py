@@ -1334,7 +1334,7 @@ code{font:12px ui-monospace,Consolas,monospace;background:var(--secondary);paddi
 .muted{color:var(--muted-foreground)}.small{font-size:12.5px;margin:4px 0}
 nav{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0 8px;font-size:14px}
 .panel,.card,.summary{background:var(--card);border-radius:12px;padding:18px 20px}
-.panel>h3:first-child{margin-top:0}.panels{display:grid;gap:14px;margin-top:14px}.pair{display:flex;flex-wrap:wrap;gap:8px 48px;align-items:flex-start}.pair>div{flex:1 1 520px;min-width:0}.pair>div>h4:first-child{margin-top:4px}.panel .callout.star{background:var(--background)}
+.panel>h3:first-child{margin-top:0}.panels{display:grid;gap:14px;margin-top:14px}.pair>div{min-width:0}.pair>div>h4:first-child{margin-top:4px}.pair>div+div{margin-top:20px}.panel .callout.star{background:var(--background)}
 details.shap{margin:8px 0 0;border:1px solid var(--border);border-radius:10px;padding:0 14px}
 details.shap>summary{list-style:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;color:var(--foreground);padding:10px 0}
 details.shap>summary::-webkit-details-marker{display:none}
