@@ -44,7 +44,7 @@ from bbtx import provenance
 from bbtx.locations import REPO_ROOT
 from bbtx.paths import DEFAULT_DATASET, Evaluation, Project, Training
 
-TOP_GENES = 15
+TOP_GENES = 10
 TOP_PATHWAYS = 10
 SANKEY_TOP = 8  # nodes per layer in the Sankey; the rest merge into "other"
 HEATMAP_ROWS = 20
@@ -1006,6 +1006,29 @@ def shap_entry(e: Entry, name: str, pnames: dict, pos: str) -> str:
     return "".join(out)
 
 
+def _chip(text: str, direction: float, tip: str) -> str:
+    cls = "pos" if direction > 0.1 else "neg" if direction < -0.1 else "neu"
+    short = text if len(text) <= 40 else text[:38] + "…"
+    return f'<span class="chip" data-tip="{esc(tip)}"><i class="swatch {cls}"></i>{esc(short)}</span>'
+
+
+def shap_preview(e: Entry, pnames: dict, n_genes: int = 3) -> str:
+    """One line for a closed SHAP block: the top genes and the top pathway."""
+    parts = []
+    if e.gene_shap is not None and len(e.gene_shap):
+        chips = "".join(_chip(r.gene, _num(r.direction), f"{r.gene}: mean |SHAP| {fmt(r.importance)}")
+                        for r in e.gene_shap.head(n_genes).itertuples())
+        parts.append(f'<span class="pv"><span class="muted">top genes</span>{chips}</span>')
+    if e.pathway_shap is not None and len(e.pathway_shap):
+        r = e.pathway_shap.iloc[0]  # sorted by |weight| over all layers
+        name = pnames.get(r.node, r.node)
+        parts.append(f'<span class="pv"><span class="muted">top pathway</span>'
+                     + _chip(name, float(np.sign(r.weight)),
+                             f"{name} ({r.node}), layer {r.layer}: SHAP weight {fmt(r.weight)}")
+                     + '</span>')
+    return "".join(parts)
+
+
 def _has_shap(e: Entry) -> bool:
     return e.gene_shap is not None or e.pathway_shap is not None
 
@@ -1232,14 +1255,17 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
     shap_es = [e for e in es if _has_shap(e)]
     shap = ""
     if shap_es:
-        shap = (f'<h4 class="sub" id="shap-{esc(t.training_id)}">SHAP</h4>' + _shap_legend(pos, neg)
-                + '<p class="muted small">Genes: mean |SHAP| over the test subjects; colour from the '
-                'correlation between a gene\'s expression and its SHAP value. Pathways: layer-wise '
-                f'SHAP weight of each BINN node; colour is its sign (positive → {esc(pos)}).</p>'
-                + "".join((f'<h4 class="ct-title">{esc(e.cell_type)}</h4>' if len(es) > 1 else "")
-                          + shap_entry(e, f"{name} · {e.cell_type}", pnames, pos) for e in shap_es))
-    # many boxes or SHAP charts: let the card take the full row
-    wide = len(per_ct) + len(gens) > 3 or bool(shap_es)
+        explain = (_shap_legend(pos, neg)
+                   + '<p class="muted small">Genes: mean |SHAP| over the test subjects; colour from the '
+                   'correlation between a gene\'s expression and its SHAP value. Pathways: layer-wise '
+                   f'SHAP weight of each BINN node; colour is its sign (positive → {esc(pos)}).</p>')
+        # closed by default: a line with the top genes and pathway, the charts on click
+        shap = (f'<div class="shap-blocks" id="shap-{esc(t.training_id)}"><h4 class="sub">SHAP</h4>'
+                + "".join(f'<details class="shap"><summary><b>{esc(e.cell_type)}</b>'
+                          f'{shap_preview(e, pnames)}</summary>{explain}'
+                          + shap_entry(e, f"{name} · {e.cell_type}", pnames, pos) + '</details>'
+                          for e in shap_es) + '</div>')
+    wide = len(per_ct) + len(gens) > 3  # an open SHAP block widens the card in CSS
     return (f'<article class="card{" wide" if wide else ""}" id="t-{esc(t.training_id)}">'
             f'<header><i class="swatch big" {_c(slot)}></i><h3>{esc(name)}</h3>'
             f'{_badge(t.model.upper())}{_state_badge(state)}</header>'
@@ -1277,7 +1303,16 @@ code{font:12px ui-monospace,Consolas,monospace;background:var(--surface-2);paddi
 nav{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0 8px;font-size:14px}
 .panel,.card,.summary{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px 20px}
 .card{border:none}
-.card h4.ct-title{margin:20px 0 4px;font-size:15px;border-top:1px solid var(--border);padding-top:14px}
+details.shap{margin:8px 0 0;border:1px solid var(--border);border-radius:10px;padding:0 14px}
+details.shap>summary{list-style:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;color:var(--text);padding:10px 0}
+details.shap>summary::-webkit-details-marker{display:none}
+details.shap>summary::before{content:'▸';color:var(--text-2);transition:transform .15s}
+details.shap[open]>summary::before{transform:rotate(90deg)}
+details.shap[open]>summary{border-bottom:1px solid var(--border);margin-bottom:8px}
+details.shap>summary:hover b{color:var(--accent)}
+.pv{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}.pv>.muted{font-size:12.5px;margin-right:2px}
+.chip{display:inline-flex;align-items:center;background:var(--surface-2);border-radius:999px;padding:2px 10px;font-size:12.5px;white-space:nowrap}.chip .swatch{margin-right:5px}
+details.shap>:last-child{margin-bottom:14px}
 .summary h2{margin-top:0}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:20px 0}
 .tile{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
@@ -1323,7 +1358,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .cell-text.plain{fill:var(--text)}.cell-outline{fill:transparent;stroke-width:2}.cell-outline.none{stroke:var(--border)}.cell-outline.q0{stroke:var(--q0)}.cell-outline.q1{stroke:var(--q1)}.cell-outline.q2{stroke:var(--q2)}.cell-outline.q3{stroke:var(--q3)}.cell-outline.q4{stroke:var(--q4)}.cell-outline.q5{stroke:var(--q5)}.cell-outline.q6{stroke:var(--q6)}
 [data-tip]{cursor:default}
 .grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(520px,100%),1fr));gap:8px 28px;align-items:start}
-.cards{display:grid;gap:14px;align-items:start;grid-template-columns:repeat(auto-fill,minmax(min(620px,100%),1fr))}.card.wide{grid-column:1/-1}
+.cards{display:grid;gap:14px;align-items:start;grid-template-columns:repeat(auto-fill,minmax(min(620px,100%),1fr))}.card.wide,.card:has(details.shap[open]){grid-column:1/-1}
 .card header{display:flex;align-items:center;gap:10px;margin-bottom:8px}.card h3{margin:0}
 .card dl{display:grid;grid-template-columns:90px 1fr;gap:3px 12px;margin:0;font-size:13.5px}
 .card dt{color:var(--text-2)}.card dd{margin:0}
@@ -1365,6 +1400,9 @@ const asc=!th.classList.contains('asc');tb.querySelectorAll('th').forEach(h=>h.c
 const body=tb.tBodies[0];const rows=[...body.rows];const val=r=>{const c=r.cells[i];const v=c.dataset.sort??c.textContent.trim();
 const n=parseFloat(v);return isNaN(n)?v:n};rows.sort((a,b)=>{const x=val(a),y=val(b);if(x==='–')return 1;if(y==='–')return -1;
 return (x>y?1:x<y?-1:0)*(asc?1:-1)});rows.forEach(r=>body.appendChild(r))})})});
+const openHash=()=>{const t=location.hash&&document.getElementById(decodeURIComponent(location.hash.slice(1)));
+if(t){t.querySelectorAll('details').forEach(d=>d.open=true);t.scrollIntoView()}};
+addEventListener('hashchange',openHash);openHash();
 const btn=document.querySelector('.theme');btn.addEventListener('click',()=>{const d=document.documentElement;
 const dark=d.dataset.theme?d.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;d.dataset.theme=dark?'light':'dark'});
 """
