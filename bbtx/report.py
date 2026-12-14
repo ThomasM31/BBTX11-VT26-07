@@ -18,8 +18,9 @@ What goes in, per training and cell type:
     balanced accuracy, F1, MCC, confusion matrix, ROC curve)
   * generalisation: every evaluation of the training on another dataset
   * SHAP: top genes (``shap/real_shap_values_<cell_type>.csv``) and top pathways per BINN
-    layer (``shap/shap_explanation_layered_<cell_type>.pkl``), and how their ranks
-    compare across trainings
+    layer (``shap/shap_explanation_layered_<cell_type>.pkl``), a Sankey of the SHAP flow
+    from genes through the layers to the output (same file, built like
+    shap_analysis/plot_sankey.py), and how the ranks compare across trainings
 
 ``--summary FILE``: a text file with your own takeaways, shown at the top. Blank lines
 separate paragraphs; lines starting with "- " become bullet points.
@@ -45,7 +46,9 @@ from bbtx.paths import DEFAULT_DATASET, Evaluation, Project, Training
 
 TOP_GENES = 15
 TOP_PATHWAYS = 10
+SANKEY_TOP = 8  # nodes per layer in the Sankey; the rest merge into "other"
 HEATMAP_ROWS = 20
+TOP_K = 20  # size of the top sets compared between trainings (Jaccard overlap)
 RANK_DEPTH = 50  # ranks deeper than this show as "not in top"
 
 CV_KEYS = [  # (mean key, std key, fold-scores key, label) as logged by the pipelines
@@ -102,6 +105,7 @@ class Entry:
     gens: list[Generalization] = field(default_factory=list)
     gene_shap: pd.DataFrame | None = None          # gene, importance, direction
     pathway_shap: pd.DataFrame | None = None       # node, layer, weight, importance
+    layered: pd.DataFrame | None = None            # shap_explanation_layered edges
 
     @property
     def test_auc(self) -> float:
@@ -192,14 +196,19 @@ def _gene_shap(folder: Path, cell_type: str) -> pd.DataFrame | None:
     return out.sort_values("importance", ascending=False).reset_index(drop=True)
 
 
-def _pathway_shap(folder: Path, cell_type: str) -> pd.DataFrame | None:
+def _layered(folder: Path, cell_type: str) -> pd.DataFrame | None:
     files = sorted(folder.glob(f"*shap_explanation_layered_{cell_type}*.pkl"))
     exact = folder / f"shap_explanation_layered_{cell_type}.pkl"
     path = exact if exact.exists() else (files[-1] if files else None)
     if path is None:
         return None
     df = pd.read_pickle(path)  # the project's own output
-    if not {"Source", "SHAP_Weight", "Source_Layer"} <= set(df.columns):
+    cols = {"Source", "Target", "SHAP_Weight", "Source_Layer", "Target_Layer"}
+    return df if isinstance(df, pd.DataFrame) and cols <= set(df.columns) else None
+
+
+def _pathway_shap(df: pd.DataFrame | None) -> pd.DataFrame | None:
+    if df is None:
         return None
     nodes = (df.groupby(["Source", "Source_Layer"], as_index=False)["SHAP_Weight"].first()
                .rename(columns={"Source": "node", "Source_Layer": "layer",
@@ -254,7 +263,8 @@ def collect(trainings: list[Training], cell_types: list[str] | None) -> list[Ent
             shap_dir = training.dir / "shap"
             if shap_dir.is_dir():
                 e.gene_shap = _gene_shap(shap_dir, cell_type)
-                e.pathway_shap = _pathway_shap(shap_dir, cell_type)
+                e.layered = _layered(shap_dir, cell_type)
+                e.pathway_shap = _pathway_shap(e.layered)
             entries.append(e)
     return entries
 
@@ -433,35 +443,244 @@ def bar_chart(rows: list[tuple[str, float, float, str]], label: str, value_title
     return str(svg)
 
 
+def _rank_cell(svg: Svg, x0: float, y: float, w: float, h: float, r: float, tip: str,
+               text: str, outline: bool = False) -> None:
+    if outline and (math.isinf(r) or r > RANK_DEPTH):
+        svg.add(f'<rect class="cell-outline none" x="{x0 + 2}" y="{y + 2}" width="{w - 4}" '
+                f'height="{h - 4}" rx="3" data-tip="{esc(tip)}"/>')
+        svg.add(f'<text class="cell-text plain" x="{x0 + w / 2}" y="{y + 15}" '
+                f'text-anchor="middle">{esc(text)}</text>')
+        return
+    if math.isinf(r) or r > RANK_DEPTH:
+        svg.add(f'<rect class="cell empty" x="{x0 + 1}" y="{y + 1}" width="{w - 2}" '
+                f'height="{h - 2}" rx="3" data-tip="{esc(tip)}"/>')
+        return
+    step = min(6, int(math.log2(max(r, 1))))  # rank 1 darkest
+    if outline:  # summary column: the colour as a border, so it reads apart from the ranks
+        svg.add(f'<rect class="cell-outline q{step}" x="{x0 + 2}" y="{y + 2}" width="{w - 4}" '
+                f'height="{h - 4}" rx="3" data-tip="{esc(tip)}"/>')
+        svg.add(f'<text class="cell-text plain" x="{x0 + w / 2}" y="{y + 15}" '
+                f'text-anchor="middle">{esc(text)}</text>')
+        return
+    svg.add(f'<rect class="cell q{step}" x="{x0 + 1}" y="{y + 1}" width="{w - 2}" '
+            f'height="{h - 2}" rx="3" data-tip="{esc(tip)}"/>')
+    svg.add(f'<text class="cell-text q{step}" x="{x0 + w / 2}" y="{y + 15}" '
+            f'text-anchor="middle">{esc(text)}</text>')
+
+
 def rank_heatmap(entries: list[Entry], names: dict, ranks: dict[str, pd.Series],
-                 row_names: list[tuple[str, str]], label: str) -> str:
-    """Rows: genes / pathways; columns: trainings; cell: rank within that training."""
-    cell_w, cell_h, left, top = 64, 22, 300, 150
-    svg = Svg(left + cell_w * len(entries) + 160, top + cell_h * len(row_names) + 8, label)
+                 rows: list["Consensus"], label: str) -> str:
+    """Rows: genes / pathways; columns: trainings; cell: rank within that training.
+
+    Two summary columns on the right: the median rank over the trainings and in how many
+    of them the row is in the top RANK_DEPTH. The first row (the overall top) gets a star.
+    """
+    cell_w, cell_h, left, top, gap, bar_w = 64, 22, 300, 150, 18, 90
+    n = len(entries)
+    sx = left + cell_w * n + gap  # summary columns
+    svg = Svg(sx + cell_w + 8 + bar_w + 60, top + cell_h * len(rows) + 8, label)
     for j, e in enumerate(entries):
         cx = left + j * cell_w + cell_w / 2
         col = f"{names[e.training.training_id]} · {e.cell_type}"
         svg.add(f'<text class="col-label" transform="translate({cx:.1f} {top - 8}) rotate(-35)">'
                 f'<title>{esc(col)}</title>{esc(col if len(col) <= 44 else col[:42] + "…")}</text>')
-    for i, (key, shown) in enumerate(row_names):
+    for x, text in ((sx + cell_w / 2, "median rank"), (sx + cell_w + 8 + bar_w / 2, f"in top {RANK_DEPTH}")):
+        svg.add(f'<text class="col-label strong" transform="translate({x:.1f} {top - 8}) rotate(-35)">'
+                f'{esc(text)}</text>')
+    svg.add(f'<line class="sep" x1="{sx - gap / 2}" x2="{sx - gap / 2}" y1="{top - 4}" '
+            f'y2="{top + cell_h * len(rows)}"/>')
+    for i, row in enumerate(rows):
         y = top + i * cell_h
-        short = shown if len(shown) <= 46 else shown[:44] + "…"
-        svg.add(f'<text class="row-label" x="{left - 8}" y="{y + 15}" text-anchor="end">'
-                f'<title>{esc(shown)}</title>{esc(short)}</text>')
+        shown = row.name
+        short = shown if len(shown) <= 44 else shown[:42] + "…"
+        star = i == 0 and row.hits > 0
+        svg.add(f'<text class="row-label{" strong" if star else ""}" x="{left - 8}" y="{y + 15}" '
+                f'text-anchor="end"><title>{esc(shown)}</title>{"★ " if star else ""}{esc(short)}</text>')
         for j, e in enumerate(entries):
-            r = ranks[_entry_key(e)].get(key)
-            x0 = left + j * cell_w
+            r = ranks[_entry_key(e)].get(row.key)
             col = f"{names[e.training.training_id]} · {e.cell_type}"
-            if r is None or r > RANK_DEPTH:
-                svg.add(f'<rect class="cell empty" x="{x0 + 1}" y="{y + 1}" width="{cell_w - 2}" '
-                        f'height="{cell_h - 2}" rx="3" data-tip="{esc(shown)} · {esc(col)}: '
-                        f'{"not in this model" if r is None else f"rank {r}"}"/>')
+            tip = f"{shown} · {col}: " + ("not in this model" if r is None else f"rank {r}")
+            _rank_cell(svg, left + j * cell_w, y, cell_w, cell_h,
+                       math.inf if r is None else r, tip, str(r))
+        med = row.median
+        med_text = f">{RANK_DEPTH}" if med > RANK_DEPTH else f"{med:g}"
+        _rank_cell(svg, sx, y, cell_w, cell_h, med,
+                   f"{shown}: median rank {med_text} over {n} trainings", med_text, outline=True)
+        bw = bar_w * row.hits / n
+        svg.add(f'<rect class="track" x="{sx + cell_w + 8}" y="{y + 7}" width="{bar_w}" height="8" rx="4"/>')
+        if bw:
+            svg.add(f'<rect class="bar neu-strong" x="{sx + cell_w + 8}" y="{y + 7}" width="{bw:.1f}" '
+                    f'height="8" rx="4" data-tip="{esc(shown)}: in the top {RANK_DEPTH} of '
+                    f'{row.hits} of {n} trainings"/>')
+        svg.add(f'<text class="value" x="{sx + cell_w + 8 + bar_w + 6}" y="{y + 15}">'
+                f'{row.hits}/{n}</text>')
+    return str(svg)
+
+
+def jaccard_heatmap(entries: list[Entry], names: dict, sets: list[set], kind: str,
+                    label: str) -> str:
+    """Trainings x trainings; cell: Jaccard overlap |A ∩ B| / |A ∪ B| of their top sets."""
+    cell, left, top = 58, 300, 150
+    n = len(entries)
+    svg = Svg(left + cell * n + 160, top + cell * n + 8, label)
+    cols = [f"{names[e.training.training_id]} · {e.cell_type}" for e in entries]
+    for j, col in enumerate(cols):
+        cx = left + j * cell + cell / 2
+        svg.add(f'<text class="col-label" transform="translate({cx:.1f} {top - 8}) rotate(-35)">'
+                f'<title>{esc(col)}</title>{esc(col if len(col) <= 44 else col[:42] + "…")}</text>')
+    for i, row in enumerate(cols):
+        y = top + i * cell
+        svg.add(f'<text class="row-label" x="{left - 8}" y="{y + cell / 2 + 4}" text-anchor="end">'
+                f'<title>{esc(row)}</title>{esc(row if len(row) <= 46 else row[:44] + "…")}</text>')
+        for j, col in enumerate(cols):
+            a, b = sets[i], sets[j]
+            union = len(a | b)
+            jac = len(a & b) / union if union else math.nan
+            x0 = left + j * cell
+            if i == j or math.isnan(jac):  # the diagonal is always 1
+                svg.add(f'<rect class="cell empty" x="{x0 + 1}" y="{y + 1}" width="{cell - 2}" '
+                        f'height="{cell - 2}" rx="3"/>')
                 continue
-            step = min(6, int(math.log2(r)))  # rank 1 darkest
-            svg.add(f'<rect class="cell q{step}" x="{x0 + 1}" y="{y + 1}" width="{cell_w - 2}" '
-                    f'height="{cell_h - 2}" rx="3" data-tip="{esc(shown)} · {esc(col)}: rank {r}"/>')
-            svg.add(f'<text class="cell-text q{step}" x="{x0 + cell_w / 2}" y="{y + 15}" '
-                    f'text-anchor="middle">{r}</text>')
+            step = 6 - round(jac * 6)  # full overlap darkest
+            tip = (f"{row} vs {col}: {len(a & b)} of the top {kind} shared "
+                   f"({len(a)} and {len(b)} in the sets), Jaccard {jac:.2f}")
+            svg.add(f'<rect class="cell q{step}" x="{x0 + 1}" y="{y + 1}" width="{cell - 2}" '
+                    f'height="{cell - 2}" rx="3" data-tip="{esc(tip)}"/>')
+            svg.add(f'<text class="cell-text q{step}" x="{x0 + cell / 2}" y="{y + cell / 2 + 4}" '
+                    f'text-anchor="middle">{jac:.2f}</text>')
+    return str(svg)
+
+
+OTHER, OUTPUT = "\0other", "\0output"
+
+
+def sankey_flows(df: pd.DataFrame, n_top: int = SANKEY_TOP) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Flows through the BINN as shap_analysis/plot_sankey.py builds them.
+
+    Per layer the n_top sources by summed |SHAP weight| keep their own node, the rest
+    merge into "other"; each layer's flow is normalised to 1. Returns (nodes, links):
+    nodes has node, layer, weight (signed, the node's own SHAP weight), value;
+    links has source, target (both (node, layer) tuples), value, weight.
+    """
+    d = df[["Source", "Target", "SHAP_Weight", "Source_Layer", "Target_Layer"]].copy()
+    d["abs"] = d["SHAP_Weight"].abs()
+    out_layer = int(d["Target_Layer"].max())
+    keep = {int(layer): set(g.groupby("Source")["abs"].sum().nlargest(n_top).index)
+            for layer, g in d.groupby("Source_Layer")}
+
+    def node(name, layer):
+        layer = int(layer)
+        if layer == out_layer:
+            return (OUTPUT, layer)
+        return (name if name in keep.get(layer, ()) else OTHER, layer)
+
+    d["s"] = [node(n, l) for n, l in zip(d["Source"], d["Source_Layer"])]
+    d["t"] = [node(n, l) for n, l in zip(d["Target"], d["Target_Layer"])]
+    total = d.groupby("Source_Layer")["abs"].transform("sum").replace(0, np.nan)
+    d["value"] = (d["abs"] / total).fillna(0)
+    links = (d.groupby(["s", "t"], sort=False)
+               .agg(value=("value", "sum"), weight=("SHAP_Weight", "sum")).reset_index()
+               .rename(columns={"s": "source", "t": "target"}))
+    links = links[links["value"] > 0]
+
+    own = d.groupby("s")["SHAP_Weight"].first()  # every edge of a node carries its weight
+    out_v = links.groupby("source")["value"].sum()
+    in_v = links.groupby("target")["value"].sum()
+    keys = list(dict.fromkeys(list(links["source"]) + list(links["target"])))
+    nodes = pd.DataFrame({
+        "key": keys,
+        "node": [k[0] for k in keys],
+        "layer": [k[1] for k in keys],
+        "weight": [own.get(k, math.nan) if k[0] not in (OTHER, OUTPUT) else math.nan for k in keys],
+        "value": [max(out_v.get(k, 0), in_v.get(k, 0)) for k in keys],
+    })
+    nodes["other"] = nodes["node"] == OTHER
+    nodes = (nodes.sort_values(["layer", "other", "value"], ascending=[True, True, False])
+                  .drop(columns="other").reset_index(drop=True))
+    return nodes, links
+
+
+def sankey_chart(df: pd.DataFrame, pnames: dict, pos: str, label: str,
+                 n_top: int = SANKEY_TOP) -> str:
+    """Layered SHAP flow from genes through pathway layers to the output, as an SVG."""
+    nodes, links = sankey_flows(df, n_top)
+    if nodes.empty:
+        return ""
+    layers = sorted(nodes["layer"].unique())
+    width, top, bottom, node_w, pad = 1100, 26, 8, 12, 14
+    tallest = int(nodes.groupby("layer").size().max())
+    height = top + bottom + max(360, tallest * 40)
+    col_total = nodes.groupby("layer")["value"].sum().max() or 1
+    scale = (height - top - bottom - pad * (tallest - 1)) / col_total
+    gap = (width - node_w) / max(1, len(layers) - 1)
+    last = layers[-1]
+
+    def title(n) -> str:
+        if n == OUTPUT:
+            return f"output ({pos})"
+        if n == OTHER:
+            return "other"
+        return pnames.get(n, n)
+
+    pos_xy: dict[tuple, list[float]] = {}  # key -> [x, y, h, out_offset, in_offset]
+    for li, layer in enumerate(layers):
+        col = nodes[nodes["layer"] == layer]
+        used = col["value"].sum() * scale + pad * (len(col) - 1)
+        y = top + (height - top - bottom - used) / 2
+        for r in col.itertuples():
+            h = max(r.value * scale, 1.5)
+            pos_xy[r.key] = [li * gap, y, h, 0.0, 0.0]
+            y += h + pad
+
+    svg = Svg(width, height, label)
+    for li, layer in enumerate(layers):
+        name = "genes" if layer == 0 else (f"output ({pos})" if layer == last else f"layer {layer}")
+        anchor = "start" if li == 0 else "end" if layer == last else "middle"
+        x = li * gap + (0 if li == 0 else node_w if layer == last else node_w / 2)
+        svg.add(f'<text class="axis-title" x="{x:.1f}" y="12" text-anchor="{anchor}">{esc(name)}</text>')
+
+    # links leave and enter their nodes in the order of the node at the other end
+    links = links.assign(sy=[pos_xy[k][1] for k in links["source"]],
+                         ty=[pos_xy[k][1] for k in links["target"]],
+                         sk=links["source"].map(str), tk=links["target"].map(str))
+    out_order = links.sort_values(["sk", "ty"]).index
+    in_order = links.sort_values(["tk", "sy"]).index
+    y0s, y1s = {}, {}
+    for i in out_order:
+        s = pos_xy[links.at[i, "source"]]
+        y0s[i] = s[1] + s[3]
+        s[3] += links.at[i, "value"] * scale
+    for i in in_order:
+        t = pos_xy[links.at[i, "target"]]
+        y1s[i] = t[1] + t[4]
+        t[4] += links.at[i, "value"] * scale
+    for i in links.sort_values("value").index:  # big flows on top
+        src, tgt = links.at[i, "source"], links.at[i, "target"]
+        v, w = links.at[i, "value"], links.at[i, "weight"]
+        h = max(v * scale, 0.6)
+        x0, x1 = pos_xy[src][0] + node_w, pos_xy[tgt][0]
+        y0, y1, xm = y0s[i], y1s[i], (x0 + x1) / 2
+        cls = "neu" if src[0] == OTHER else "pos" if w > 0 else "neg"
+        tip = (f"{title(src[0])} → {title(tgt[0])}: {v:.1%} of the layer {src[1]} flow, "
+               f"SHAP weight {fmt(w)}")
+        svg.add(f'<path class="sk-link {cls}" d="M{x0:.1f},{y0:.1f} C{xm:.1f},{y0:.1f} {xm:.1f},{y1:.1f} '
+                f'{x1:.1f},{y1:.1f} V{y1 + h:.1f} C{xm:.1f},{y1 + h:.1f} {xm:.1f},{y0 + h:.1f} '
+                f'{x0:.1f},{y0 + h:.1f} Z" data-tip="{esc(tip)}"/>')
+
+    for r in nodes.itertuples():
+        x, y, h = pos_xy[r.key][:3]
+        full = title(r.node)
+        cls = ("neu" if math.isnan(r.weight) else "pos" if r.weight > 0 else "neg")
+        ident = "" if r.node in (OTHER, OUTPUT) or full == r.node else f" ({r.node})"
+        tip = (f"{full}{ident}, layer {r.layer}: {r.value:.1%} of the flow"
+               + ("" if math.isnan(r.weight) else f", SHAP weight {fmt(r.weight)}"))
+        svg.add(f'<rect class="sk-node {cls}" x="{x:.1f}" y="{y:.1f}" width="{node_w}" '
+                f'height="{h:.1f}" rx="2" data-tip="{esc(tip)}"/>')
+        if r.layer == last:
+            continue  # named in the column title
+        short = full if len(full) <= 30 else full[:28] + "…"
+        svg.add(f'<text class="sk-label" x="{x + node_w + 4:.1f}" y="{y + h / 2 + 4:.1f}">'
+                f'<title>{esc(full)}</title>{esc(short)}</text>')
     return str(svg)
 
 
@@ -494,10 +713,26 @@ def _figure(path: Path) -> str:
 
 
 def _confusion(cm: list[list[int]], pos: str, neg: str) -> str:
+    """2x2 confusion matrix with counts and the share of each true class (row), shaded
+    white to blue by that share."""
     (tn, fp), (fn, tp) = cm
+
+    def cell(count: int, total: int, true: str, pred: str) -> str:
+        share = count / total if total else math.nan
+        ok = true == pred
+        pct = "–" if math.isnan(share) else f"{share:.0%}"
+        tint = 0 if math.isnan(share) else round(70 * share)
+        tip = (f"{count} of {total} true {true} predicted {pred} ({pct}): "
+               + ("correct" if ok else "wrong"))
+        return (f'<td class="{"ok" if ok else ""}" style="--a:{tint}%" data-tip="{esc(tip)}">'
+                f'<b>{count}</b><span>{pct}</span></td>')
+
+    n_neg, n_pos = tn + fp, fn + tp
     return (f'<table class="cm"><tr><th></th><th>pred. {esc(neg)}</th><th>pred. {esc(pos)}</th></tr>'
-            f'<tr><th>true {esc(neg)}</th><td class="ok">{tn}</td><td>{fp}</td></tr>'
-            f'<tr><th>true {esc(pos)}</th><td>{fn}</td><td class="ok">{tp}</td></tr></table>')
+            f'<tr><th>true {esc(neg)} <span class="muted">({n_neg})</span></th>'
+            f'{cell(tn, n_neg, neg, neg)}{cell(fp, n_neg, neg, pos)}</tr>'
+            f'<tr><th>true {esc(pos)} <span class="muted">({n_pos})</span></th>'
+            f'{cell(fn, n_pos, pos, neg)}{cell(tp, n_pos, pos, pos)}</tr></table>')
 
 
 METRIC_COLS = [  # key in Entry.test, header, tooltip
@@ -681,9 +916,68 @@ def shap_section(entries: list[Entry], names: dict, pnames: dict, pos: str, neg:
                                          "|SHAP weight|"))
             out.append("<div>" + "".join(parts) + "</div>")
         out.append("</div>")
+        if e.layered is not None:
+            chart = sankey_chart(e.layered, pnames, pos, f"SHAP flow through the network, {name}")
+            if chart:
+                out.append(f'<h4>Flow through the network: top {SANKEY_TOP} nodes per layer</h4>'
+                           f'<p class="muted small">Band width: share of each layer\'s |SHAP '
+                           f'weight|; colour: sign of the source node\'s weight (grey = the '
+                           f'other nodes of that layer merged). Hover for names and values.</p>'
+                           f'<div class="sankey">{chart}</div>')
 
     out.append(_shap_comparison(with_shap, names, pnames))
     return "".join(out)
+
+
+@dataclass
+class Consensus:
+    """One gene / pathway summarised over the compared trainings."""
+
+    key: str
+    name: str
+    median: float   # median rank, inf where missing in most trainings
+    hits: int       # trainings with it in the top RANK_DEPTH
+    in_top_k: int   # trainings with it in the top TOP_K
+    score: float    # mean reciprocal rank, the last tie-break
+
+
+def consensus(ranks: list[pd.Series], pnames: dict) -> list[Consensus]:
+    """Every gene / pathway in some training's top RANK_DEPTH, most consistent first."""
+    keys = dict.fromkeys(k for r in ranks for k in r.index[:RANK_DEPTH])
+    out = []
+    for k in keys:
+        rs = [float(r[k]) if k in r.index else math.inf for r in ranks]
+        out.append(Consensus(k, pnames.get(k, k), float(np.median(rs)),
+                             sum(x <= RANK_DEPTH for x in rs), sum(x <= TOP_K for x in rs),
+                             float(np.mean([1 / x for x in rs]))))
+    return sorted(out, key=lambda c: (c.median, -c.hits, -c.score))
+
+
+def _names(cs: list[Consensus], limit: int = 8) -> str:
+    shown = ", ".join(esc(c.name) for c in cs[:limit])
+    return shown + (f" and {len(cs) - limit} more" if len(cs) > limit else "")
+
+
+def _shared_text(cs: list[Consensus], n: int, kind: str) -> str:
+    every = [c for c in cs if c.in_top_k == n]
+    text = ""
+    if every or n < 3:  # with many trainings an empty "every" says little: skip it
+        text = f"In the top {TOP_K} of every training: <b>{len(every)}</b>"
+        text += f" ({_names(every)})." if every else "."
+    if n >= 3:  # with many trainings "every" is rarely anyone: say how widely shared instead
+        half = math.ceil(n / 2)
+        most = [c for c in cs if c.in_top_k >= half]
+        if most:
+            most.sort(key=lambda c: (-c.in_top_k, c.median))
+            text += (f" In the top {TOP_K} of at least half of them ({half} of {n}): "
+                     f"<b>{len(most)}</b> ({_names(most)}).")
+        else:
+            best = max((c.in_top_k for c in cs), default=0)
+            widest = sorted((c for c in cs if c.in_top_k == best), key=lambda c: c.median)
+            if best:
+                text += (f" Most widely shared {kind}: {_names(widest)}, in the top {TOP_K} of "
+                         f"{best} of {n} trainings ({best / n:.0%}).")
+    return text
 
 
 def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
@@ -693,26 +987,38 @@ def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
         if len(es) < 2:
             continue
         ranks = {}
-        score: dict[str, float] = {}
         for e in es:
             df = getattr(e, attr)
             r = pd.Series(np.arange(1, len(df) + 1), index=df[key_col].to_numpy())
-            r = r[~r.index.duplicated()]
-            ranks[_entry_key(e)] = r
-            for k, v in r.items():
-                score[k] = score.get(k, 0) + 1 / v  # reward being near the top anywhere
-        keys = sorted(score, key=score.get, reverse=True)[:HEATMAP_ROWS]
-        shown = [(k, pnames.get(k, k)) for k in keys]
-        top_sets = [set(ranks[_entry_key(e)].index[:20]) for e in es]
-        shared = set.intersection(*top_sets)
+            ranks[_entry_key(e)] = r[~r.index.duplicated()]
+        series = [ranks[_entry_key(e)] for e in es]
+        cs = consensus(series, pnames)
+        n = len(es)
+        top_sets = [set(r.index[:TOP_K]) for r in series]
+        pairs = [len(a & b) / len(a | b) for i, a in enumerate(top_sets)
+                 for b in top_sets[i + 1:] if a | b]
+        best = cs[0] if cs and cs[0].hits else None
+        star = ""
+        if best:
+            med = f">{RANK_DEPTH}" if best.median > RANK_DEPTH else f"{best.median:g}"
+            ident = "" if best.name == best.key else f" <code>{esc(best.key)}</code>"
+            star = (f'<p class="callout star">★ Overall top {kind[:-1]}: <b>{esc(best.name)}</b>{ident}. '
+                    f'Median rank {med} over {n} trainings; in the top {RANK_DEPTH} of '
+                    f'{best.hits} of them ({best.hits / n:.0%}) and the top {TOP_K} of '
+                    f'{best.in_top_k}.</p>')
         html_parts.append(
-            f'<h3>{kind.capitalize()} across trainings</h3>'
-            f'<p class="muted">Rank of each {kind[:-1]} within each training (1 = most important; '
-            f'empty = below rank {RANK_DEPTH} or not in that model). In the top 20 of every '
-            f'training: <b>{len(shared)}</b>'
-            + (f" ({esc(', '.join(sorted(pnames.get(s, s) for s in shared))[:300])})" if shared else "")
-            + '.</p>'
-            + rank_heatmap(es, names, ranks, shown, f"Rank of top {kind} across trainings"))
+            f'<h3>{kind.capitalize()} across trainings</h3>' + star
+            + f'<p class="muted">Rank of each {kind[:-1]} within each training (1 = most important; '
+            f'empty = below rank {RANK_DEPTH} or not in that model). Right: the median rank over '
+            f'the trainings (a missing rank counts as worst) and in how many of them the {kind[:-1]} '
+            f'is in the top {RANK_DEPTH}. Rows are sorted by median rank, then by that count. '
+            + _shared_text(cs, n, kind) + '</p>'
+            + rank_heatmap(es, names, ranks, cs[:HEATMAP_ROWS], f"Rank of top {kind} across trainings")
+            + f'<h4>Overlap of the top {TOP_K} {kind}</h4>'
+            f'<p class="muted">Jaccard index of each pair\'s top-{TOP_K} sets: shared {kind} '
+            f'divided by all {kind} in either set (1 = same set, 0 = nothing shared). '
+            f'Mean over pairs: <b>{fmt(float(np.mean(pairs)) if pairs else math.nan, 2)}</b>.</p>'
+            + jaccard_heatmap(es, names, top_sets, kind, f"Jaccard overlap of top {kind}"))
     return "".join(html_parts)
 
 
@@ -783,12 +1089,12 @@ CSS = """
 --surface:#191919;--surface-2:#2a2a2a;--border:#333333;--text:#efefef;--text-2:#9c9c9c;--accent:#338ced;
 --s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
 --pos:#eb6263;--neg:#338ced;--neu:#5c5c5c;
---q0:#cce3fd;--q1:#9dc8f7;--q2:#6aabf1;--q3:#338ced;--q4:#2370cd;--q5:#1757ac;--q6:#0f4a96;--good:#0aac23;--bad:#eb6263;--qt-strong:#191919;--qt-dark:#efefef}}
+--q0:#0e3d7e;--q1:#1757ac;--q2:#2370cd;--q3:#519ced;--q4:#84b9f3;--q5:#b6d5f8;--q6:#cce3fd;--good:#0aac23;--bad:#eb6263;--qt-strong:#ffffff;--qt-dark:#191919}}
 :root[data-theme="dark"]{color-scheme:dark;--bg:#111111;--surface:#191919;--surface-2:#2a2a2a;--border:#333333;
 --text:#efefef;--text-2:#9c9c9c;--accent:#338ced;
 --s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
 --pos:#eb6263;--neg:#338ced;--neu:#5c5c5c;
---q0:#cce3fd;--q1:#9dc8f7;--q2:#6aabf1;--q3:#338ced;--q4:#2370cd;--q5:#1757ac;--q6:#0f4a96;--good:#0aac23;--bad:#eb6263;--qt-strong:#191919;--qt-dark:#efefef}
+--q0:#0e3d7e;--q1:#1757ac;--q2:#2370cd;--q3:#519ced;--q4:#84b9f3;--q5:#b6d5f8;--q6:#cce3fd;--good:#0aac23;--bad:#eb6263;--qt-strong:#ffffff;--qt-dark:#191919}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 main{max-width:1180px;margin:0 auto;padding:32px 24px 80px}
@@ -832,11 +1138,16 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round}
 .hit{fill:none;stroke:transparent;stroke-width:12}
 .roc:hover,.hit:hover+.roc{stroke-width:3}
-.bar.pos{fill:var(--pos)}.bar.neg{fill:var(--neg)}.bar.neu{fill:var(--neu)}
+.bar.pos{fill:var(--pos)}.bar.neg{fill:var(--neg)}.bar.neu{fill:var(--neu)}.bar.neu-strong{fill:var(--q2)}
+.track{fill:var(--surface-2)}.sep{stroke:var(--border)}.strong{font-weight:600}.callout.star b{font-weight:650}
+.sk-link{fill-opacity:.38}.sk-link:hover{fill-opacity:.75}.sk-link.pos,.sk-node.pos{fill:var(--pos)}.sk-link.neg,.sk-node.neg{fill:var(--neg)}.sk-link.neu,.sk-node.neu{fill:var(--neu)}
+.sankey{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px}.sankey svg{min-width:820px;width:100%;height:auto}
+.sk-node{stroke:var(--surface);stroke-width:1}.sk-label{fill:var(--text);font-size:11px;paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round;pointer-events:none}
 .cell.empty{fill:var(--surface-2)}
 .cell.q0{fill:var(--q0)}.cell.q1{fill:var(--q1)}.cell.q2{fill:var(--q2)}.cell.q3{fill:var(--q3)}.cell.q4{fill:var(--q4)}.cell.q5{fill:var(--q5)}.cell.q6{fill:var(--q6)}
 .cell-text{font-size:11px;pointer-events:none;font-variant-numeric:tabular-nums;fill:var(--qt-dark)}
 .cell-text.q0,.cell-text.q1,.cell-text.q2{fill:var(--qt-strong)}
+.cell-text.plain{fill:var(--text)}.cell-outline{fill:transparent;stroke-width:2}.cell-outline.none{stroke:var(--border)}.cell-outline.q0{stroke:var(--q0)}.cell-outline.q1{stroke:var(--q1)}.cell-outline.q2{stroke:var(--q2)}.cell-outline.q3{stroke:var(--q3)}.cell-outline.q4{stroke:var(--q4)}.cell-outline.q5{stroke:var(--q5)}.cell-outline.q6{stroke:var(--q6)}
 [data-tip]{cursor:default}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(520px,1fr));gap:8px 28px}
 .cards{display:grid;gap:14px}
@@ -850,9 +1161,11 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .badge.unfinished{color:var(--s4);border-color:currentColor}
 table.cm{border-collapse:collapse;font-size:12px;margin:6px 0}
 .cm th{font-weight:500;color:var(--text-2);padding:3px 8px;text-align:left}
-.cm td{text-align:center;padding:4px 12px;border:1px solid var(--border);font-variant-numeric:tabular-nums}
-.cm td.ok{background:var(--surface-2);font-weight:600}
+.cm td{text-align:center;padding:4px 14px;min-width:64px;border:1px solid var(--border);font-variant-numeric:tabular-nums}
+.cm td{background:color-mix(in srgb,var(--q2) var(--a),#ffffff);color:#191919}
+.cm td b{display:block;font-weight:600;font-size:13px}.cm td span{display:block;font-size:11px;opacity:.8}
 .callout{background:var(--surface);border:1px dashed var(--border);border-radius:10px;padding:12px 16px;color:var(--text-2)}
+.callout.star{border-style:solid;color:var(--text);margin:8px 0}
 details{margin-top:10px}summary{cursor:pointer;color:var(--accent);font-size:13.5px}
 .figs{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px}
 figure{margin:0;max-width:480px}figure img{max-width:100%;border-radius:8px;border:1px solid var(--border);background:#fff}
