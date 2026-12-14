@@ -1135,19 +1135,19 @@ def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
                     f'{best.hits} of them ({best.hits / n:.0%}) and the top {TOP_K} of '
                     f'{best.in_top_k}.</p>')
         html_parts.append(
-            f'<h3>{kind.capitalize()} across trainings</h3>' + star
-            + f'<p class="muted">Rank of each {kind[:-1]} within each training (1 = most important; '
+            f'<div class="panel shap-kind"><h3>{kind.capitalize()} across trainings</h3>' + star
+            + f'<div class="pair"><div><h4>Rank in each training</h4><p class="muted">Rank of each {kind[:-1]} within each training (1 = most important; '
             f'empty = below rank {depth} or not in that model). Right: the median rank over '
             f'the trainings (a missing rank counts as worst) and in how many of them the {kind[:-1]} '
             f'is in the top {depth}. Rows are sorted by median rank, then by that count. '
             + _shared_text(cs, n, kind) + '</p>'
             + rank_heatmap(es, names, ranks, cs[:HEATMAP_ROWS], f"Rank of top {kind} across trainings", depth)
-            + f'<h4>Overlap of the top {TOP_K} {kind}</h4>'
+            + f'</div><div><h4>Overlap of the top {TOP_K} {kind}</h4>'
             f'<p class="muted">Jaccard index of each pair\'s top-{TOP_K} sets: shared {kind} '
             f'divided by all {kind} in either set (1 = same set, 0 = nothing shared). '
             f'Mean over pairs: <b>{fmt(float(np.mean(pairs)) if pairs else math.nan, 2)}</b>.</p>'
-            + jaccard_heatmap(es, names, top_sets, kind, f"Jaccard overlap of top {kind}"))
-    return "".join(html_parts)
+            + jaccard_heatmap(es, names, top_sets, kind, f"Jaccard overlap of top {kind}") + '</div></div></div>')
+    return f'<div class="panels">{"".join(html_parts)}</div>' if html_parts else ""
 
 
 def _cohort_run(g: Generalization) -> str:
@@ -1334,6 +1334,7 @@ code{font:12px ui-monospace,Consolas,monospace;background:var(--secondary);paddi
 .muted{color:var(--muted-foreground)}.small{font-size:12.5px;margin:4px 0}
 nav{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0 8px;font-size:14px}
 .panel,.card,.summary{background:var(--card);border-radius:12px;padding:18px 20px}
+.panel>h3:first-child{margin-top:0}.panels{display:grid;gap:14px;margin-top:14px}.pair{display:flex;flex-wrap:wrap;gap:8px 48px;align-items:flex-start}.pair>div{flex:1 1 520px;min-width:0}.pair>div>h4:first-child{margin-top:4px}.panel .callout.star{background:var(--background)}
 details.shap{margin:8px 0 0;border:1px solid var(--border);border-radius:10px;padding:0 14px}
 details.shap>summary{list-style:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;color:var(--foreground);padding:10px 0}
 details.shap>summary::-webkit-details-marker{display:none}
@@ -1491,7 +1492,7 @@ def render(project: Project, entries: list[Entry], *, title: str, summary: Path 
     for ct in cell_types:
         es = [e for e in entries if e.cell_type == ct and "roc" in e.test]
         if es:
-            rocs.append(f'<div class="hl-panel"><h3>{esc(ct)}</h3>{roc_chart(es, names, ct)}'
+            rocs.append(f'<div class="panel hl-panel"><h3>{esc(ct)}</h3>{roc_chart(es, names, ct)}'
                         f'{series_legend(es, names, lambda e: "AUC " + fmt(e.test["roc_auc"]), True)}</div>')
 
     cards = "".join(training_card(t, [e for e in entries if e.training is t], names[t.training_id],
