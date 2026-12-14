@@ -26,6 +26,10 @@ Add a note afterwards (the id of what it goes on must be given explicitly):
     python -m bbtx --training TRAINING_ID --evaluation EVALUATION_ID --note "..."
 
 Add --json to print the raw run.json / training.json / evaluation.json.
+
+Compare trainings in a shareable HTML report (metrics, ROC, generalisation, SHAP):
+
+    python -m bbtx.report [TRAINING_ID ...]          # see python -m bbtx.report --help
 """
 
 from __future__ import annotations

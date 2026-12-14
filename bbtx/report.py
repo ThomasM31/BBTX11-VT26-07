@@ -1,0 +1,1016 @@
+"""Compare trainings in one self-contained HTML report, to share with collaborators.
+
+    python -m bbtx.report                              # every training that logged results
+    python -m bbtx.report TRAINING_ID [TRAINING_ID ...]  # these trainings, in this order
+    python -m bbtx.report --run RUN_ID                 # every training on one run
+    python -m bbtx.report --latest 4                   # the 4 newest trainings with results
+    python -m bbtx.report ... --cell-types test1_combined test2_combined
+    python -m bbtx.report ... --title "BINN vs SVM, December" --summary takeaways.md
+
+The report is a single .html file (charts are inline SVG, no internet needed), written to
+``<dataset>/figures/reports/`` unless ``--out`` is given. Open it in any browser, or
+attach it to an e-mail / Teams message.
+
+What goes in, per training and cell type:
+  * the record: label, note, notes, who / when / which commit, settings, hyperparameters
+  * cross-validation scores (logged in training.json) and held-out test metrics
+    (computed from the ``*_test_results_*.csv`` predictions: ROC AUC, average precision,
+    balanced accuracy, F1, MCC, confusion matrix, ROC curve)
+  * generalisation: every evaluation of the training on another dataset
+  * SHAP: top genes (``shap/real_shap_values_<cell_type>.csv``) and top pathways per BINN
+    layer (``shap/shap_explanation_layered_<cell_type>.pkl``), and how their ranks
+    compare across trainings
+
+``--summary FILE``: a text file with your own takeaways, shown at the top. Blank lines
+separate paragraphs; lines starting with "- " become bullet points.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import math
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from bbtx import provenance
+from bbtx.locations import REPO_ROOT
+from bbtx.paths import DEFAULT_DATASET, Evaluation, Project, Training
+
+TOP_GENES = 15
+TOP_PATHWAYS = 10
+HEATMAP_ROWS = 20
+RANK_DEPTH = 50  # ranks deeper than this show as "not in top"
+
+CV_KEYS = [  # (mean key, std key, fold-scores key, label) as logged by the pipelines
+    ("nested_cv_mean", "nested_cv_std", "outer_scores", "nested CV"),
+    ("cv_score_mean", "cv_score_std", None, "CV"),
+    ("cv_mean", "cv_std", "cv_scores", "CV"),
+]
+HP_KEYS = ["hp_lr", "hp_weight_decay", "hp_dropout", "hp_epochs", "final_epochs",
+           "cv_best_epoch", "hp_cv_score", "n_genes"]
+SETTING_KEYS = ["folds_outer", "folds_inner", "max_epochs", "n_trials", "n_hvgs",
+                "batch_size", "n_layers", "train_size", "eval_metric"]
+
+
+def esc(value) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def fmt(value, digits: int = 3) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "–"
+    if isinstance(value, (int, np.integer)):
+        return str(value)
+    if isinstance(value, (float, np.floating)):
+        if value != 0 and (abs(value) < 1e-3 or abs(value) >= 1e5):
+            return f"{value:.2e}"
+        return f"{value:.{digits}f}"
+    return str(value)
+
+
+# =========================================================================== data
+
+@dataclass
+class Generalization:
+    evaluation: Evaluation
+    dataset: str
+    metrics: dict
+    finished: bool
+
+
+@dataclass
+class Entry:
+    """One training on one cell type."""
+
+    training: Training
+    cell_type: str
+    logged: dict
+    color: int = 0                       # palette slot of the training, 0 = gray
+    cv_kind: str = ""
+    cv_mean: float = math.nan
+    cv_std: float = math.nan
+    folds: list[float] = field(default_factory=list)
+    test: dict = field(default_factory=dict)       # metrics from the predictions file
+    prediction_file: Path | None = None
+    gens: list[Generalization] = field(default_factory=list)
+    gene_shap: pd.DataFrame | None = None          # gene, importance, direction
+    pathway_shap: pd.DataFrame | None = None       # node, layer, weight, importance
+
+    @property
+    def test_auc(self) -> float:
+        auc = self.test.get("roc_auc")
+        return auc if auc is not None else _num(self.logged.get("test_auc"))
+
+    @property
+    def auc_mismatch(self) -> bool:
+        logged, computed = _num(self.logged.get("test_auc")), self.test.get("roc_auc")
+        return (computed is not None and not math.isnan(logged) and not math.isnan(computed)
+                and abs(logged - computed) > 1e-6)
+
+
+def _num(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def _state(rec) -> str:
+    info = rec.info
+    if info.get("finished"):
+        return "finished"
+    return "failed" if info.get("failures") else "unfinished"
+
+
+def _find_predictions(folder: Path, model: str, cell_type: str, started_as: str | None
+                      ) -> Path | None:
+    """``[<started_as>_]<model>_test_results_<cell_type>[_<params>].csv``."""
+    if not folder.is_dir():
+        return None
+    pattern = re.compile(rf"(^|_){re.escape(model)}_test_results_{re.escape(cell_type)}(_.*)?\.csv$",
+                         re.IGNORECASE)
+    found = sorted(f for f in folder.glob("*.csv") if pattern.search(f.name))
+    own = [f for f in found if started_as and f.name.startswith(started_as)]
+    return (own or found or [None])[-1]
+
+
+def prediction_metrics(df: pd.DataFrame) -> dict:
+    from sklearn import metrics as m
+
+    y_true = df["y_true"].to_numpy().astype(int)
+    y_prob = df["y_prob"].to_numpy().astype(float)
+    y_pred = (y_prob >= 0.5).astype(int)
+    both = len(np.unique(y_true)) == 2
+    out = {
+        "n": int(len(y_true)), "n_pos": int(y_true.sum()),
+        "roc_auc": m.roc_auc_score(y_true, y_prob) if both else math.nan,
+        "average_precision": m.average_precision_score(y_true, y_prob) if both else math.nan,
+        "balanced_accuracy": m.balanced_accuracy_score(y_true, y_pred),
+        "accuracy": m.accuracy_score(y_true, y_pred),
+        "f1": m.f1_score(y_true, y_pred, zero_division=0),
+        "mcc": m.matthews_corrcoef(y_true, y_pred),
+        "cm": m.confusion_matrix(y_true, y_pred, labels=[0, 1]).tolist(),
+    }
+    if both:
+        fpr, tpr, _ = m.roc_curve(y_true, y_prob)
+        out["roc"] = (fpr.tolist(), tpr.tolist())
+    return out
+
+
+def _read_predictions(path: Path | None) -> dict:
+    if path is None:
+        return {}
+    try:
+        df = pd.read_csv(path)
+        return prediction_metrics(df) if {"y_true", "y_prob"} <= set(df.columns) else {}
+    except Exception as e:  # a broken file must not stop the whole report
+        print(f"bbtx.report: could not read {path}: {e}", file=sys.stderr)
+        return {}
+
+
+def _gene_shap(folder: Path, cell_type: str) -> pd.DataFrame | None:
+    shap_file = folder / f"real_shap_values_{cell_type}.csv"
+    if not shap_file.exists():
+        return None
+    shap = pd.read_csv(shap_file)
+    out = pd.DataFrame({"gene": shap.columns, "importance": shap.abs().mean().to_numpy()})
+    expr_file = folder / f"real_expression_values_{cell_type}.csv"
+    out["direction"] = math.nan
+    if expr_file.exists():
+        expr = pd.read_csv(expr_file)
+        if list(expr.columns) == list(shap.columns) and len(expr) == len(shap) > 2:
+            # does higher expression push the prediction towards class 1?
+            with np.errstate(invalid="ignore", divide="ignore"):
+                out["direction"] = [np.corrcoef(expr[g], shap[g])[0, 1] for g in shap.columns]
+    return out.sort_values("importance", ascending=False).reset_index(drop=True)
+
+
+def _pathway_shap(folder: Path, cell_type: str) -> pd.DataFrame | None:
+    files = sorted(folder.glob(f"*shap_explanation_layered_{cell_type}*.pkl"))
+    exact = folder / f"shap_explanation_layered_{cell_type}.pkl"
+    path = exact if exact.exists() else (files[-1] if files else None)
+    if path is None:
+        return None
+    df = pd.read_pickle(path)  # the project's own output
+    if not {"Source", "SHAP_Weight", "Source_Layer"} <= set(df.columns):
+        return None
+    nodes = (df.groupby(["Source", "Source_Layer"], as_index=False)["SHAP_Weight"].first()
+               .rename(columns={"Source": "node", "Source_Layer": "layer",
+                                "SHAP_Weight": "weight"}))
+    nodes = nodes[nodes["layer"] >= 1]  # layer 0 = genes, shown from the gene-level SHAP
+    nodes["importance"] = nodes["weight"].abs()
+    return nodes.sort_values("importance", ascending=False).reset_index(drop=True)
+
+
+def _cv(entry: Entry) -> None:
+    for mean_key, std_key, folds_key, kind in CV_KEYS:
+        if mean_key in entry.logged:
+            entry.cv_kind = kind
+            entry.cv_mean = _num(entry.logged.get(mean_key))
+            entry.cv_std = _num(entry.logged.get(std_key))
+            entry.folds = [_num(v) for v in entry.logged.get(folds_key) or []] if folds_key else []
+            return
+
+
+def _generalizations(training: Training, cell_type: str) -> list[Generalization]:
+    out = []
+    for ev in training.evaluations():
+        logged = ev.results_by().get(cell_type)
+        if logged is None:
+            continue
+        metrics = {k[len("gen_"):]: v for k, v in logged.items() if k.startswith("gen_")}
+        metrics["n"] = logged.get("n_subjects")
+        computed = _read_predictions(_find_predictions(
+            ev.dir / "results", training.model, cell_type, None))
+        metrics.update({k: v for k, v in computed.items() if v is not None})
+        out.append(Generalization(ev, ev.dataset, metrics, bool(ev.info.get("finished"))))
+    return out
+
+
+def collect(trainings: list[Training], cell_types: list[str] | None) -> list[Entry]:
+    entries = []
+    slot = 0
+    for training in trainings:
+        results = training.results_by()
+        names = [c for c in results if not cell_types or c in cell_types]
+        if not names:
+            continue
+        slot += 1
+        started_as = training.settings.get("started_as")
+        for cell_type in names:
+            e = Entry(training, cell_type, results[cell_type], color=slot if slot <= 8 else 0)
+            _cv(e)
+            e.prediction_file = _find_predictions(training.dir / "results", training.model,
+                                                  cell_type, started_as)
+            e.test = _read_predictions(e.prediction_file)
+            e.gens = _generalizations(training, cell_type)
+            shap_dir = training.dir / "shap"
+            if shap_dir.is_dir():
+                e.gene_shap = _gene_shap(shap_dir, cell_type)
+                e.pathway_shap = _pathway_shap(shap_dir, cell_type)
+            entries.append(e)
+    return entries
+
+
+def pathway_names(project: Project) -> dict[str, str]:
+    for path in (project.reactome / "ReactomePathways.txt",
+                 REPO_ROOT / "pathways" / "ReactomePathways.txt"):
+        if path.exists():
+            names = {}
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    names[parts[0]] = parts[1]
+            return names
+    return {}
+
+
+def training_name(t: Training, show_user: bool) -> str:
+    """Its label, else "<MODEL> dd/mm HH:MM" (+ user when trainings come from several)."""
+    tid = t.training_id
+    m = re.match(r"(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})\d{2}_([^_]+)", tid)
+    if t.info.get("label"):
+        name = t.info["label"]
+    elif m:
+        name = f"{t.model.upper()} {m[3]}/{m[2]} {m[4]}:{m[5]}"
+    else:
+        name = tid
+    if show_user and m and not t.info.get("label"):
+        name += f" ({m[6]})"
+    return name
+
+
+# ====================================================================== SVG charts
+
+class Svg:
+    def __init__(self, width: int, height: int, label: str):
+        self.w, self.h, self.parts = width, height, []
+        self.label = label
+
+    def add(self, s: str) -> None:
+        self.parts.append(s)
+
+    def __str__(self) -> str:
+        return (f'<svg class="chart" viewBox="0 0 {self.w} {self.h}" width="{self.w}" '
+                f'role="img" aria-label="{esc(self.label)}">' + "".join(self.parts) + "</svg>")
+
+
+def _c(slot: int) -> str:
+    return f'style="--c:var(--s{slot})"'
+
+
+def _diamond(x: float, y: float, r: float) -> str:
+    return f"M{x:.1f},{y - r:.1f} L{x + r:.1f},{y:.1f} L{x:.1f},{y + r:.1f} L{x - r:.1f},{y:.1f} Z"
+
+
+def _auc_axis(svg: Svg, x0: float, w: float, y_top: float, y_bottom: float,
+              lo: float = 0.0, hi: float = 1.0, title: str = "ROC AUC") -> None:
+    ticks = [round(lo + i * (hi - lo) / 4, 3) for i in range(5)]
+    for t in ticks:
+        x = x0 + (t - lo) / (hi - lo) * w
+        svg.add(f'<line class="grid" x1="{x:.1f}" x2="{x:.1f}" y1="{y_top}" y2="{y_bottom}"/>')
+        svg.add(f'<text class="tick" x="{x:.1f}" y="{y_bottom + 16}" text-anchor="middle">{t:g}</text>')
+    if lo < 0.5 < hi:
+        x = x0 + (0.5 - lo) / (hi - lo) * w
+        svg.add(f'<line class="chance" x1="{x:.1f}" x2="{x:.1f}" y1="{y_top}" y2="{y_bottom}"/>')
+        svg.add(f'<text class="tick" x="{x + 4:.1f}" y="{y_top + 10}">chance</text>')
+    svg.add(f'<text class="axis-title" x="{x0 + w / 2:.1f}" y="{y_bottom + 34}" '
+            f'text-anchor="middle">{esc(title)}</text>')
+
+
+def score_chart(entries: list[Entry], names: dict) -> str:
+    """Per training: fold scores, CV mean ± sd, held-out test AUC, external AUC."""
+    row, left, right, top = 34, 210, 30, 12
+    w_plot = 560
+    height = top + row * len(entries) + 48
+    svg = Svg(left + w_plot + right, height, "Cross-validation and test ROC AUC per training")
+    x = lambda v: left + v * w_plot  # noqa: E731
+    _auc_axis(svg, left, w_plot, top - 4, top + row * len(entries))
+    for i, e in enumerate(entries):
+        y = top + row * i + row / 2
+        name = names[e.training.training_id]
+        svg.add(f'<text class="row-label" x="{left - 12}" y="{y + 4:.1f}" text-anchor="end">'
+                f'{esc(name)}</text>')
+        g = [f'<g {_c(e.color)}>']
+        if not math.isnan(e.cv_mean):
+            sd = 0 if math.isnan(e.cv_std) else e.cv_std
+            lo, hi = max(0, e.cv_mean - sd), min(1, e.cv_mean + sd)
+            tip = f"{name} · {e.cv_kind} {fmt(e.cv_mean)} ± {fmt(e.cv_std)}"
+            g.append(f'<line class="range" x1="{x(lo):.1f}" x2="{x(hi):.1f}" y1="{y}" y2="{y}"/>')
+            for k, f in enumerate(e.folds):
+                if not math.isnan(f):
+                    g.append(f'<circle class="fold" cx="{x(f):.1f}" cy="{y}" r="4" '
+                             f'data-tip="{esc(name)} · fold {k + 1}: {fmt(f)}"/>')
+            g.append(f'<circle class="cvmean" cx="{x(e.cv_mean):.1f}" cy="{y}" r="6" '
+                     f'data-tip="{esc(tip)}"/>')
+        if not math.isnan(e.test_auc):
+            g.append(f'<path class="test" d="{_diamond(x(e.test_auc), y, 7)}" '
+                     f'data-tip="{esc(name)} · held-out test AUC {fmt(e.test_auc)}"/>')
+        for gen in e.gens:
+            auc = _num(gen.metrics.get("roc_auc"))
+            if not math.isnan(auc):
+                g.append(f'<rect class="gen" x="{x(auc) - 5:.1f}" y="{y - 5}" width="10" height="10" '
+                         f'rx="2" data-tip="{esc(name)} · {esc(gen.dataset)} AUC {fmt(auc)}"/>')
+        g.append("</g>")
+        svg.add("".join(g))
+    return str(svg)
+
+
+def score_legend(has_gen: bool) -> str:
+    items = [
+        '<svg width="14" height="14"><circle class="fold" cx="7" cy="7" r="4" style="--c:var(--text-2)"/></svg> CV fold',
+        '<svg width="34" height="14"><line class="range" x1="2" x2="32" y1="7" y2="7" style="--c:var(--text-2)"/>'
+        '<circle class="cvmean" cx="17" cy="7" r="5" style="--c:var(--text-2)"/></svg> CV mean ± sd',
+        f'<svg width="16" height="16"><path class="test" d="{_diamond(8, 8, 7)}" style="--c:var(--text-2)"/></svg> held-out test',
+    ]
+    if has_gen:
+        items.append('<svg width="14" height="14"><rect class="gen" x="2" y="2" width="10" height="10" rx="2" '
+                     'style="--c:var(--text-2)"/></svg> external cohort')
+    return '<div class="legend">' + "".join(f"<span>{i}</span>" for i in items) + "</div>"
+
+
+def roc_chart(entries: list[Entry], names: dict, cell_type: str) -> str:
+    size, pad = 300, 44
+    svg = Svg(size + pad + 16, size + pad + 12, f"ROC curves, {cell_type}")
+    x = lambda v: pad + v * size  # noqa: E731
+    y = lambda v: 8 + (1 - v) * size  # noqa: E731
+    for t in (0, 0.25, 0.5, 0.75, 1):
+        svg.add(f'<line class="grid" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="{y(0)}" y2="{y(1)}"/>')
+        svg.add(f'<line class="grid" x1="{x(0)}" x2="{x(1)}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>')
+        svg.add(f'<text class="tick" x="{x(t):.1f}" y="{y(0) + 16}" text-anchor="middle">{t:g}</text>')
+        svg.add(f'<text class="tick" x="{x(0) - 6}" y="{y(t) + 4:.1f}" text-anchor="end">{t:g}</text>')
+    svg.add(f'<line class="chance" x1="{x(0)}" y1="{y(0)}" x2="{x(1)}" y2="{y(1)}"/>')
+    svg.add(f'<text class="axis-title" x="{x(0.5)}" y="{y(0) + 34}" text-anchor="middle">'
+            f'false positive rate</text>')
+    svg.add(f'<text class="axis-title" transform="translate(12 {y(0.5)}) rotate(-90)" '
+            f'text-anchor="middle">true positive rate</text>')
+    for e in entries:
+        if "roc" not in e.test:
+            continue
+        fpr, tpr = e.test["roc"]
+        d = "M" + " L".join(f"{x(a):.1f},{y(b):.1f}" for a, b in zip(fpr, tpr))
+        tip = f"{names[e.training.training_id]} · AUC {fmt(e.test['roc_auc'])} (n={e.test['n']})"
+        svg.add(f'<g {_c(e.color)}><path class="roc" d="{d}"/>'
+                f'<path class="hit" d="{d}" data-tip="{esc(tip)}"/></g>')
+    return str(svg)
+
+
+def series_legend(entries: list[Entry], names: dict, value=None) -> str:
+    seen, items = set(), []
+    for e in entries:
+        tid = e.training.training_id
+        if tid in seen:
+            continue
+        seen.add(tid)
+        extra = f' <span class="muted">{esc(value(e))}</span>' if value else ""
+        items.append(f'<span><i class="swatch" {_c(e.color)}></i>{esc(names[tid])}{extra}</span>')
+    return '<div class="legend">' + "".join(items) + "</div>"
+
+
+def bar_chart(rows: list[tuple[str, float, float, str]], label: str, value_title: str) -> str:
+    """Horizontal bars: (name, value, direction -1..1 or nan, tooltip)."""
+    row, left, w_plot, right = 22, 300, 300, 70
+    svg = Svg(left + w_plot + right, row * len(rows) + 30, label)
+    top = max((r[1] for r in rows), default=1) or 1
+    for i, (name, value, direction, tip) in enumerate(rows):
+        y = 4 + i * row
+        short = name if len(name) <= 46 else name[:44] + "…"
+        cls = "pos" if direction > 0.1 else "neg" if direction < -0.1 else "neu"
+        w = max(2.0, value / top * w_plot)
+        svg.add(f'<text class="row-label" x="{left - 8}" y="{y + 13}" text-anchor="end">'
+                f'<title>{esc(name)}</title>{esc(short)}</text>')
+        svg.add(f'<path class="bar {cls}" d="M{left},{y + 3} h{w - 4:.1f} a4,4 0 0 1 4,4 v6 '
+                f'a4,4 0 0 1 -4,4 h-{w - 4:.1f} Z" data-tip="{esc(tip)}"/>')
+        svg.add(f'<text class="value" x="{left + w + 6:.1f}" y="{y + 13}">{fmt(value)}</text>')
+    svg.add(f'<text class="axis-title" x="{left}" y="{row * len(rows) + 22}">{esc(value_title)}</text>')
+    return str(svg)
+
+
+def rank_heatmap(entries: list[Entry], names: dict, ranks: dict[str, pd.Series],
+                 row_names: list[tuple[str, str]], label: str) -> str:
+    """Rows: genes / pathways; columns: trainings; cell: rank within that training."""
+    cell_w, cell_h, left, top = 64, 22, 300, 150
+    svg = Svg(left + cell_w * len(entries) + 160, top + cell_h * len(row_names) + 8, label)
+    for j, e in enumerate(entries):
+        cx = left + j * cell_w + cell_w / 2
+        col = f"{names[e.training.training_id]} · {e.cell_type}"
+        svg.add(f'<text class="col-label" transform="translate({cx:.1f} {top - 8}) rotate(-35)">'
+                f'<title>{esc(col)}</title>{esc(col if len(col) <= 44 else col[:42] + "…")}</text>')
+    for i, (key, shown) in enumerate(row_names):
+        y = top + i * cell_h
+        short = shown if len(shown) <= 46 else shown[:44] + "…"
+        svg.add(f'<text class="row-label" x="{left - 8}" y="{y + 15}" text-anchor="end">'
+                f'<title>{esc(shown)}</title>{esc(short)}</text>')
+        for j, e in enumerate(entries):
+            r = ranks[_entry_key(e)].get(key)
+            x0 = left + j * cell_w
+            col = f"{names[e.training.training_id]} · {e.cell_type}"
+            if r is None or r > RANK_DEPTH:
+                svg.add(f'<rect class="cell empty" x="{x0 + 1}" y="{y + 1}" width="{cell_w - 2}" '
+                        f'height="{cell_h - 2}" rx="3" data-tip="{esc(shown)} · {esc(col)}: '
+                        f'{"not in this model" if r is None else f"rank {r}"}"/>')
+                continue
+            step = min(6, int(math.log2(r)))  # rank 1 darkest
+            svg.add(f'<rect class="cell q{step}" x="{x0 + 1}" y="{y + 1}" width="{cell_w - 2}" '
+                    f'height="{cell_h - 2}" rx="3" data-tip="{esc(shown)} · {esc(col)}: rank {r}"/>')
+            svg.add(f'<text class="cell-text q{step}" x="{x0 + cell_w / 2}" y="{y + 15}" '
+                    f'text-anchor="middle">{r}</text>')
+    return str(svg)
+
+
+def _entry_key(e: Entry) -> str:
+    return f"{e.training.training_id}|{e.cell_type}"
+
+
+# ========================================================================= HTML
+
+def _badge(text: str, kind: str = "") -> str:
+    return f'<span class="badge {kind}">{esc(text)}</span>'
+
+
+def _commit(ctx: dict) -> str:
+    git = (ctx or {}).get("git") or {}
+    if not git:
+        return "unknown"
+    text = f"{(git.get('commit') or '')[:8]} on {git.get('branch') or '?'}"
+    return text + (" + uncommitted changes" if git.get("dirty") else "")
+
+
+def _when(iso: str | None) -> str:
+    return (iso or "?")[:16].replace("T", " ")
+
+
+def _figure(path: Path) -> str:
+    data = base64.b64encode(path.read_bytes()).decode("ascii")
+    return (f'<figure><img loading="lazy" src="data:image/png;base64,{data}" alt="{esc(path.stem)}">'
+            f'<figcaption>{esc(path.name)}</figcaption></figure>')
+
+
+def _confusion(cm: list[list[int]], pos: str, neg: str) -> str:
+    (tn, fp), (fn, tp) = cm
+    return (f'<table class="cm"><tr><th></th><th>pred. {esc(neg)}</th><th>pred. {esc(pos)}</th></tr>'
+            f'<tr><th>true {esc(neg)}</th><td class="ok">{tn}</td><td>{fp}</td></tr>'
+            f'<tr><th>true {esc(pos)}</th><td>{fn}</td><td class="ok">{tp}</td></tr></table>')
+
+
+METRIC_COLS = [  # key in Entry.test, header, tooltip
+    ("roc_auc", "Test AUC", "ROC AUC on the held-out test subjects"),
+    ("average_precision", "AP", "average precision (area under precision-recall)"),
+    ("balanced_accuracy", "Bal. acc.", "balanced accuracy at threshold 0.5"),
+    ("f1", "F1", "F1 score at threshold 0.5"),
+    ("mcc", "MCC", "Matthews correlation coefficient at threshold 0.5"),
+]
+
+
+def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) -> str:
+    head = ["Training", "Model", "Preprocessing", "Cell type", "CV AUC"]
+    head_tips = ["", "", "variant / params of the run", "", "mean ± sd over the outer folds"]
+    for _, h, tip in METRIC_COLS:
+        head.append(h)
+        head_tips.append(tip)
+    head.append("n test")
+    head_tips.append("test subjects (class 1 / total)")
+    for ds in gen_datasets:
+        head.append(f"{ds} AUC")
+        head_tips.append(f"ROC AUC of the model on {ds} (generalisation)")
+
+    # best value per column within each cell type
+    best: dict[tuple[str, str], float] = {}
+    for e in entries:
+        vals = {"cv": e.cv_mean, **{k: _num(e.test.get(k)) for k, _, _ in METRIC_COLS}}
+        vals["roc_auc"] = e.test_auc
+        for ds in gen_datasets:
+            vals[ds] = _gen_auc(e, ds)
+        for k, v in vals.items():
+            if not math.isnan(v):
+                best[(e.cell_type, k)] = max(best.get((e.cell_type, k), -math.inf), v)
+
+    def cell(e: Entry, key: str, value: float, text: str | None = None, extra: str = "") -> str:
+        is_best = (not math.isnan(value) and len(entries) > 1
+                   and value == best.get((e.cell_type, key)))
+        cls = ' class="num best"' if is_best else ' class="num"'
+        sort = "" if math.isnan(value) else f' data-sort="{value}"'
+        return f"<td{cls}{sort}>{text if text is not None else fmt(value)}{extra}</td>"
+
+    rows = []
+    for e in entries:
+        t = e.training
+        r = [f'<td data-sort="{esc(names[t.training_id])}"><i class="swatch" {_c(e.color)}></i>'
+             f'<a href="#t-{esc(t.training_id)}">{esc(names[t.training_id])}</a></td>',
+             f"<td>{esc(t.model.upper())}</td>",
+             f'<td>{esc(t.run.variant)}<br><span class="muted">{esc(t.run.params)}</span></td>',
+             f"<td>{esc(e.cell_type)}</td>"]
+        cv_text = (f"{fmt(e.cv_mean)} <span class='muted'>± {fmt(e.cv_std)}</span>"
+                   if not math.isnan(e.cv_mean) else "–")
+        r.append(cell(e, "cv", e.cv_mean, cv_text,
+                      f'<br><span class="muted">{esc(e.cv_kind)}'
+                      f'{f", {len(e.folds)} folds" if e.folds else ""}</span>' if e.cv_kind else ""))
+        for k, _, _ in METRIC_COLS:
+            v = e.test_auc if k == "roc_auc" else _num(e.test.get(k))
+            warn = (' <span class="warn" data-tip="test_auc in training.json is '
+                    f'{fmt(_num(e.logged.get("test_auc")))}, the predictions file gives '
+                    f'{fmt(e.test.get("roc_auc"))}">⚠</span>') if k == "roc_auc" and e.auc_mismatch else ""
+            r.append(cell(e, k, v, extra=warn))
+        r.append(f'<td class="num">{e.test["n_pos"]}/{e.test["n"]}</td>' if e.test
+                 else '<td class="num">–</td>')
+        for ds in gen_datasets:
+            r.append(cell(e, ds, _gen_auc(e, ds)))
+        rows.append("<tr>" + "".join(r) + "</tr>")
+    ths = "".join(f'<th data-tip="{esc(tip)}">{esc(h)}</th>' if tip else f"<th>{esc(h)}</th>"
+                  for h, tip in zip(head, head_tips))
+    return (f'<div class="table-wrap"><table class="metrics sortable"><thead><tr>{ths}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def _gen_auc(e: Entry, dataset: str) -> float:
+    aucs = [_num(g.metrics.get("roc_auc")) for g in e.gens if g.dataset == dataset]
+    aucs = [a for a in aucs if not math.isnan(a)]
+    return aucs[-1] if aucs else math.nan
+
+
+def stat_tiles(entries: list[Entry], names: dict) -> str:
+    trainings = {e.training.training_id for e in entries}
+    tiles = [(str(len(trainings)), "trainings compared"),
+             (str(len({e.cell_type for e in entries})), "cell types")]
+    with_test = [e for e in entries if not math.isnan(e.test_auc)]
+    if with_test:
+        b = max(with_test, key=lambda e: e.test_auc)
+        tiles.append((fmt(b.test_auc), f"best test AUC · {names[b.training.training_id]}, {b.cell_type}"))
+    with_cv = [e for e in entries if not math.isnan(e.cv_mean)]
+    if with_cv:
+        b = max(with_cv, key=lambda e: e.cv_mean)
+        tiles.append((fmt(b.cv_mean), f"best CV AUC · {names[b.training.training_id]}, {b.cell_type}"))
+    gens = [(e, g) for e in entries for g in e.gens if not math.isnan(_num(g.metrics.get("roc_auc")))]
+    if gens:
+        e, g = max(gens, key=lambda p: _num(p[1].metrics.get("roc_auc")))
+        tiles.append((fmt(_num(g.metrics.get("roc_auc"))),
+                      f"best external AUC ({g.dataset}) · {names[e.training.training_id]}"))
+    return '<div class="tiles">' + "".join(
+        f'<div class="tile"><div class="big">{esc(v)}</div><div class="muted">{esc(t)}</div></div>'
+        for v, t in tiles) + "</div>"
+
+
+def summary_html(path: Path | None) -> str:
+    if path is None:
+        return ""
+    blocks = re.split(r"\n\s*\n", path.read_text(encoding="utf-8").strip())
+    out = []
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if lines and all(ln.startswith(("- ", "* ")) for ln in lines):
+            out.append("<ul>" + "".join(f"<li>{esc(ln[2:])}</li>" for ln in lines) + "</ul>")
+        elif lines and lines[0].startswith("#"):
+            out.append(f"<h3>{esc(lines[0].lstrip('# '))}</h3>"
+                       + (f"<p>{esc(' '.join(lines[1:]))}</p>" if lines[1:] else ""))
+        else:
+            out.append(f"<p>{esc(' '.join(lines))}</p>")
+    return f'<section class="summary"><h2>Takeaways</h2>{"".join(out)}</section>'
+
+
+def generalization_section(entries: list[Entry], names: dict) -> str:
+    rows = []
+    for e in entries:
+        for g in e.gens:
+            auc = _num(g.metrics.get("roc_auc"))
+            delta = auc - e.test_auc if not (math.isnan(auc) or math.isnan(e.test_auc)) else math.nan
+            cls = "neg-text" if delta < -0.05 else "pos-text" if delta > 0.05 else ""
+            rows.append(
+                f'<tr><td><i class="swatch" {_c(e.color)}></i>{esc(names[e.training.training_id])}</td>'
+                f'<td>{esc(e.cell_type)}</td><td>{esc(g.dataset)}</td>'
+                f'<td class="num">{fmt(e.test_auc)}</td><td class="num">{fmt(auc)}</td>'
+                f'<td class="num {cls}">{"" if math.isnan(delta) or delta < 0 else "+"}{fmt(delta)}</td>'
+                f'<td class="num">{fmt(_num(g.metrics.get("balanced_accuracy")))}</td>'
+                f'<td class="num">{fmt(_num(g.metrics.get("mcc")))}</td>'
+                f'<td class="num">{fmt(g.metrics.get("n"))}</td>'
+                f'<td>{_badge(_state(g.evaluation), _state(g.evaluation))} '
+                f'<span class="muted">{esc(g.evaluation.evaluation_id)}</span></td></tr>')
+    if not rows:
+        return ('<p class="callout">No generalisation evaluations are recorded for these trainings '
+                'yet. Run <code>binn/binn_generalize.ipynb</code> for a training and it will show '
+                'up here.</p>')
+    return ('<div class="table-wrap"><table class="metrics sortable"><thead><tr><th>Training</th>'
+            '<th>Cell type</th><th>Cohort</th><th>ROSMAP test AUC</th><th>External AUC</th>'
+            '<th data-tip="external minus ROSMAP test AUC">Δ AUC</th><th>Bal. acc.</th><th>MCC</th>'
+            '<th>n</th><th>Evaluation</th></tr></thead><tbody>' + "".join(rows)
+            + "</tbody></table></div>")
+
+
+def shap_section(entries: list[Entry], names: dict, pnames: dict, pos: str, neg: str) -> str:
+    with_shap = [e for e in entries if e.gene_shap is not None or e.pathway_shap is not None]
+    if not with_shap:
+        return ('<p class="callout">None of these trainings has SHAP values yet. Run '
+                '<code>python shap_analysis/shap_pipeline.py --training TRAINING_ID</code> '
+                'and regenerate the report.</p>')
+    out = [f'<div class="legend"><span><i class="swatch pos"></i>higher expression → {esc(pos)}</span>'
+           f'<span><i class="swatch neg"></i>higher expression → {esc(neg)}</span>'
+           '<span><i class="swatch neu"></i>no clear direction</span></div>'
+           '<p class="muted">Genes: mean |SHAP| over the test subjects; colour from the '
+           'correlation between a gene\'s expression and its SHAP value. Pathways: layer-wise '
+           f'SHAP weight of each BINN node; colour is its sign (positive → {esc(pos)}).</p>']
+
+    for e in with_shap:
+        name = names[e.training.training_id]
+        out.append(f'<h3><i class="swatch" {_c(e.color)}></i>{esc(name)} · {esc(e.cell_type)}</h3>'
+                   '<div class="grid2">')
+        if e.gene_shap is not None:
+            top = e.gene_shap.head(TOP_GENES)
+            rows = [(r.gene, r.importance, _num(r.direction),
+                     f"{r.gene}: mean |SHAP| {fmt(r.importance)}"
+                     + ("" if math.isnan(_num(r.direction)) else
+                        f", corr(expression, SHAP) {fmt(r.direction, 2)}"))
+                    for r in top.itertuples()]
+            out.append(f'<div><h4>Top {len(rows)} genes</h4>'
+                       f'{bar_chart(rows, f"Top genes by mean absolute SHAP, {name}", "mean |SHAP|")}</div>')
+        if e.pathway_shap is not None:
+            parts = []
+            for layer, grp in e.pathway_shap.groupby("layer"):
+                top = grp.head(TOP_PATHWAYS)
+                rows = [(pnames.get(r.node, r.node), r.importance, float(np.sign(r.weight)),
+                         f"{pnames.get(r.node, r.node)} ({r.node}), layer {layer}: "
+                         f"SHAP weight {fmt(r.weight)}")
+                        for r in top.itertuples()]
+                parts.append(f'<h4>Layer {layer}: top {len(rows)} pathways</h4>'
+                             + bar_chart(rows, f"Top pathways in layer {layer}, {name}",
+                                         "|SHAP weight|"))
+            out.append("<div>" + "".join(parts) + "</div>")
+        out.append("</div>")
+
+    out.append(_shap_comparison(with_shap, names, pnames))
+    return "".join(out)
+
+
+def _shap_comparison(with_shap: list[Entry], names: dict, pnames: dict) -> str:
+    html_parts = []
+    for kind, attr, key_col in (("genes", "gene_shap", "gene"), ("pathways", "pathway_shap", "node")):
+        es = [e for e in with_shap if getattr(e, attr) is not None]
+        if len(es) < 2:
+            continue
+        ranks = {}
+        score: dict[str, float] = {}
+        for e in es:
+            df = getattr(e, attr)
+            r = pd.Series(np.arange(1, len(df) + 1), index=df[key_col].to_numpy())
+            r = r[~r.index.duplicated()]
+            ranks[_entry_key(e)] = r
+            for k, v in r.items():
+                score[k] = score.get(k, 0) + 1 / v  # reward being near the top anywhere
+        keys = sorted(score, key=score.get, reverse=True)[:HEATMAP_ROWS]
+        shown = [(k, pnames.get(k, k)) for k in keys]
+        top_sets = [set(ranks[_entry_key(e)].index[:20]) for e in es]
+        shared = set.intersection(*top_sets)
+        html_parts.append(
+            f'<h3>{kind.capitalize()} across trainings</h3>'
+            f'<p class="muted">Rank of each {kind[:-1]} within each training (1 = most important; '
+            f'empty = below rank {RANK_DEPTH} or not in that model). In the top 20 of every '
+            f'training: <b>{len(shared)}</b>'
+            + (f" ({esc(', '.join(sorted(pnames.get(s, s) for s in shared))[:300])})" if shared else "")
+            + '.</p>'
+            + rank_heatmap(es, names, ranks, shown, f"Rank of top {kind} across trainings"))
+    return "".join(html_parts)
+
+
+def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
+                  figures: bool) -> str:
+    info = t.info
+    created = info.get("created") or {}
+    state = _state(t)
+    slot = es[0].color
+    settings = {k: t.settings[k] for k in SETTING_KEYS if k in t.settings}
+    rows = [("id", f"<code>{esc(t.training_id)}</code>"),
+            ("run", f"{esc(t.run.variant)} / {esc(t.run.params)} / <code>{esc(t.run.run_id)}</code>"),
+            ("created", f"{esc(_when(created.get('time')))} by {esc(created.get('user') or '?')}"),
+            ("code", esc(_commit(created))),
+            ("finished", esc(_when(info.get("finished"))) if info.get("finished") else "–")]
+    if info.get("note"):
+        rows.append(("note", esc(info["note"])))
+    run_note = t.run.info.get("note")
+    if run_note:
+        rows.append(("run note", esc(run_note)))
+    for n in info.get("notes") or []:
+        rows.append(("note", f"{esc(n.get('text'))} <span class='muted'>"
+                             f"{esc(_when(n.get('time')))} {esc(n.get('user') or '')}</span>"))
+    if settings:
+        rows.append(("settings", " · ".join(f"{esc(k)} {esc(v)}" for k, v in settings.items())))
+    if info.get("failures"):
+        rows.append(("failures", f"{len(info['failures'])} recorded "
+                                 f"(<code>python -m bbtx --training {esc(t.training_id)}</code>)"))
+    dl = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
+
+    per_ct = []
+    for e in es:
+        hp = " · ".join(f"{k.removeprefix('hp_')} {fmt(e.logged[k])}" for k in HP_KEYS if k in e.logged)
+        cm = _confusion(e.test["cm"], pos, neg) if e.test.get("cm") else ""
+        src = (f'<span class="muted">predictions: {esc(e.prediction_file.name)}</span>'
+               if e.prediction_file else '<span class="muted">no predictions file found</span>')
+        per_ct.append(f'<div class="ct"><h4>{esc(e.cell_type)}</h4>{cm}'
+                      f'<p class="small">{esc(hp) or "<span class=muted>no hyperparameters logged</span>"}</p>'
+                      f'<p class="small">{src}</p></div>')
+    figs = ""
+    if figures:
+        started = t.settings.get("started_as") or ""
+        curves = sorted(f for f in (t.dir / "results").glob(f"{started}*training_curves_*.png")
+                        if any(f"_{e.cell_type}_" in f.name or f.name.endswith(f"_{e.cell_type}.png")
+                               for e in es)) if (t.dir / "results").is_dir() else []
+        if curves:
+            figs = ("<details><summary>Training curves</summary><div class='figs'>"
+                    + "".join(_figure(f) for f in curves) + "</div></details>")
+    return (f'<article class="card" id="t-{esc(t.training_id)}">'
+            f'<header><i class="swatch big" {_c(slot)}></i><h3>{esc(name)}</h3>'
+            f'{_badge(t.model.upper())}{_badge(state, state)}</header>'
+            f'<dl>{dl}</dl><div class="cts">{"".join(per_ct)}</div>{figs}</article>')
+
+
+CSS = """
+:root{color-scheme:light;--bg:#f7f7f5;--surface:#ffffff;--surface-2:#efefef;--border:#e2e2e0;
+--text:#191919;--text-2:#666666;--accent:#257de0;
+--s0:#9c9c9c;--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;
+--pos:#ec4647;--neg:#257de0;--neu:#b4b4b4;
+--q0:#0e3d7e;--q1:#1757ac;--q2:#2370cd;--q3:#519ced;--q4:#84b9f3;--q5:#b6d5f8;--q6:#cce3fd;--good:#008a17;--bad:#c62828;
+--qt-strong:#ffffff;--qt-dark:#191919}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){color-scheme:dark;--bg:#111111;
+--surface:#191919;--surface-2:#2a2a2a;--border:#333333;--text:#efefef;--text-2:#9c9c9c;--accent:#338ced;
+--s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
+--pos:#eb6263;--neg:#338ced;--neu:#5c5c5c;
+--q0:#cce3fd;--q1:#9dc8f7;--q2:#6aabf1;--q3:#338ced;--q4:#2370cd;--q5:#1757ac;--q6:#0f4a96;--good:#0aac23;--bad:#eb6263;--qt-strong:#191919;--qt-dark:#efefef}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#111111;--surface:#191919;--surface-2:#2a2a2a;--border:#333333;
+--text:#efefef;--text-2:#9c9c9c;--accent:#338ced;
+--s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
+--pos:#eb6263;--neg:#338ced;--neu:#5c5c5c;
+--q0:#cce3fd;--q1:#9dc8f7;--q2:#6aabf1;--q3:#338ced;--q4:#2370cd;--q5:#1757ac;--q6:#0f4a96;--good:#0aac23;--bad:#eb6263;--qt-strong:#191919;--qt-dark:#efefef}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:1180px;margin:0 auto;padding:32px 24px 80px}
+h1{font-size:28px;margin:0 0 4px;letter-spacing:-.01em}h2{font-size:20px;margin:44px 0 12px}
+h3{font-size:16px;margin:22px 0 8px;display:flex;align-items:center;gap:8px}h4{font-size:13px;margin:14px 0 6px;color:var(--text-2);font-weight:600}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+code{font:12px ui-monospace,Consolas,monospace;background:var(--surface-2);padding:1px 4px;border-radius:4px}
+.muted{color:var(--text-2)}.small{font-size:12.5px;margin:4px 0}
+nav{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0 8px;font-size:14px}
+.panel,.card,.summary{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px 20px}
+.summary h2{margin-top:0}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:20px 0}
+.tile{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
+.tile .big{font-size:28px;font-weight:650;font-variant-numeric:tabular-nums}.tile .muted{font-size:12.5px}
+.table-wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:12px}
+table.metrics{border-collapse:collapse;width:100%;font-size:13px}
+.metrics th{position:sticky;top:0;background:var(--surface);text-align:left;font-weight:600;color:var(--text-2);
+padding:10px 8px;border-bottom:1px solid var(--border);white-space:nowrap;cursor:pointer;user-select:none}
+.metrics th:hover{color:var(--text)}.metrics th.asc:after{content:" ▲"}.metrics th.desc:after{content:" ▼"}
+.metrics td:first-child{white-space:nowrap}
+.metrics td{padding:8px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+.metrics tr:last-child td{border-bottom:0}.metrics tbody tr:hover{background:var(--surface-2)}
+td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.best{font-weight:700}td.best:before{content:"● ";color:var(--good);font-size:9px;vertical-align:2px}
+.warn{color:var(--s4);cursor:help}.pos-text{color:var(--good)}.neg-text{color:var(--bad)}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:3px;background:var(--c,var(--s0));margin-right:6px;vertical-align:0}
+.swatch.big{width:14px;height:14px;margin:0}.swatch.pos{background:var(--pos)}.swatch.neg{background:var(--neg)}.swatch.neu{background:var(--neu)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;margin:8px 0;align-items:center}
+.legend span{display:inline-flex;align-items:center;gap:4px}.legend svg{overflow:visible}
+.charts{display:flex;flex-wrap:wrap;gap:12px 28px}.charts>div{flex:0 1 auto;min-width:0;max-width:100%}
+.charts .legend{max-width:620px}
+svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
+.grid{stroke:var(--border);stroke-width:1}.chance{stroke:var(--text-2);stroke-width:1;stroke-dasharray:4 4}
+.tick{fill:var(--text-2);font-size:11px}.axis-title{fill:var(--text-2);font-size:12px}
+.row-label,.col-label{fill:var(--text);font-size:12px}.value{fill:var(--text-2);font-size:11px;font-variant-numeric:tabular-nums}
+.range{stroke:var(--c);stroke-width:2;opacity:.55}
+.fold{fill:var(--c);fill-opacity:.35;stroke:var(--c);stroke-width:1}
+.cvmean{fill:var(--surface);stroke:var(--c);stroke-width:2.5}
+.test{fill:var(--c);stroke:var(--surface);stroke-width:2}
+.gen{fill:var(--surface);stroke:var(--c);stroke-width:2.5}
+.roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round}
+.hit{fill:none;stroke:transparent;stroke-width:12}
+.roc:hover,.hit:hover+.roc{stroke-width:3}
+.bar.pos{fill:var(--pos)}.bar.neg{fill:var(--neg)}.bar.neu{fill:var(--neu)}
+.cell.empty{fill:var(--surface-2)}
+.cell.q0{fill:var(--q0)}.cell.q1{fill:var(--q1)}.cell.q2{fill:var(--q2)}.cell.q3{fill:var(--q3)}.cell.q4{fill:var(--q4)}.cell.q5{fill:var(--q5)}.cell.q6{fill:var(--q6)}
+.cell-text{font-size:11px;pointer-events:none;font-variant-numeric:tabular-nums;fill:var(--qt-dark)}
+.cell-text.q0,.cell-text.q1,.cell-text.q2{fill:var(--qt-strong)}
+[data-tip]{cursor:default}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(520px,1fr));gap:8px 28px}
+.cards{display:grid;gap:14px}
+.card header{display:flex;align-items:center;gap:10px;margin-bottom:8px}.card h3{margin:0}
+.card dl{display:grid;grid-template-columns:90px 1fr;gap:3px 12px;margin:0;font-size:13.5px}
+.card dt{color:var(--text-2)}.card dd{margin:0}
+.cts{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
+.ct{border:1px solid var(--border);border-radius:10px;padding:4px 12px 8px;flex:1 1 260px;max-width:380px}
+.badge{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px solid var(--border);color:var(--text-2)}
+.badge.finished{color:var(--good);border-color:currentColor}.badge.failed{color:var(--bad);border-color:currentColor}
+.badge.unfinished{color:var(--s4);border-color:currentColor}
+table.cm{border-collapse:collapse;font-size:12px;margin:6px 0}
+.cm th{font-weight:500;color:var(--text-2);padding:3px 8px;text-align:left}
+.cm td{text-align:center;padding:4px 12px;border:1px solid var(--border);font-variant-numeric:tabular-nums}
+.cm td.ok{background:var(--surface-2);font-weight:600}
+.callout{background:var(--surface);border:1px dashed var(--border);border-radius:10px;padding:12px 16px;color:var(--text-2)}
+details{margin-top:10px}summary{cursor:pointer;color:var(--accent);font-size:13.5px}
+.figs{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px}
+figure{margin:0;max-width:480px}figure img{max-width:100%;border-radius:8px;border:1px solid var(--border);background:#fff}
+figcaption{font-size:11px;color:var(--text-2)}
+#tip{position:fixed;pointer-events:none;background:var(--text);color:var(--surface);font-size:12.5px;padding:6px 9px;
+border-radius:6px;max-width:340px;opacity:0;transition:opacity .08s;z-index:9}
+.theme{position:fixed;top:12px;right:14px;background:var(--surface);color:var(--text);border:1px solid var(--border);
+border-radius:99px;padding:4px 12px;font-size:12.5px;cursor:pointer}
+footer{margin-top:56px;font-size:12px;color:var(--text-2)}
+@media print{.theme,#tip,nav{display:none}body{background:#fff}details{display:block}details>*{display:block}
+.card,.panel,section{break-inside:avoid}}
+"""
+
+JS = """
+const tip=document.getElementById('tip');
+document.addEventListener('mouseover',e=>{const t=e.target.closest('[data-tip]');if(!t){tip.style.opacity=0;return}
+tip.textContent=t.dataset.tip;tip.style.opacity=1});
+document.addEventListener('mousemove',e=>{const r=tip.getBoundingClientRect();
+let x=e.clientX+14,y=e.clientY+14;if(x+r.width>innerWidth-8)x=e.clientX-r.width-14;if(y+r.height>innerHeight-8)y=e.clientY-r.height-14;
+tip.style.left=x+'px';tip.style.top=y+'px'});
+document.querySelectorAll('table.sortable').forEach(tb=>{tb.querySelectorAll('th').forEach((th,i)=>{th.addEventListener('click',()=>{
+const asc=!th.classList.contains('asc');tb.querySelectorAll('th').forEach(h=>h.classList.remove('asc','desc'));th.classList.add(asc?'asc':'desc');
+const body=tb.tBodies[0];const rows=[...body.rows];const val=r=>{const c=r.cells[i];const v=c.dataset.sort??c.textContent.trim();
+const n=parseFloat(v);return isNaN(n)?v:n};rows.sort((a,b)=>{const x=val(a),y=val(b);if(x==='–')return 1;if(y==='–')return -1;
+return (x>y?1:x<y?-1:0)*(asc?1:-1)});rows.forEach(r=>body.appendChild(r))})})});
+const btn=document.querySelector('.theme');btn.addEventListener('click',()=>{const d=document.documentElement;
+const dark=d.dataset.theme?d.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;d.dataset.theme=dark?'light':'dark'});
+"""
+
+
+def render(project: Project, entries: list[Entry], *, title: str, summary: Path | None,
+           pos: str, neg: str, figures: bool) -> str:
+    trainings: list[Training] = []
+    for e in entries:
+        if e.training not in trainings:
+            trainings.append(e.training)
+    users = {re.sub(r"^\d{6}_\d{6}_", "", t.training_id).split("_")[0] for t in trainings}
+    names = {t.training_id: training_name(t, len(users) > 1) for t in trainings}
+    # two trainings with the same name: add the id so they can be told apart
+    for tid, n in list(names.items()):
+        if list(names.values()).count(n) > 1:
+            names[tid] = f"{n} [{tid[7:13]}]"
+    cell_types = list(dict.fromkeys(e.cell_type for e in entries))
+    # compare like with like: all results for one cell type next to each other
+    entries = sorted(entries, key=lambda e: cell_types.index(e.cell_type))
+    gen_datasets = sorted({g.dataset for e in entries for g in e.gens})
+    pnames = pathway_names(project)
+
+    perf = []
+    for ct in cell_types:
+        es = [e for e in entries if e.cell_type == ct]
+        perf.append(f'<div class="panel"><h3>{esc(ct)}</h3>{score_chart(es, names)}</div>')
+    rocs = []
+    for ct in cell_types:
+        es = [e for e in entries if e.cell_type == ct and "roc" in e.test]
+        if es:
+            rocs.append(f'<div><h3>{esc(ct)}</h3>{roc_chart(es, names, ct)}'
+                        f'{series_legend(es, names, lambda e: "AUC " + fmt(e.test["roc_auc"]))}</div>')
+
+    cards = "".join(training_card(t, [e for e in entries if e.training is t], names[t.training_id],
+                                  pos, neg, figures) for t in trainings)
+    now = provenance.now()
+    git = (provenance.context().get("git") or {})
+    sections = [("summary", "Takeaways"), ("metrics", "Metrics"), ("performance", "CV vs test"),
+                ("roc", "ROC curves"), ("generalization", "Generalisation"), ("shap", "SHAP"),
+                ("trainings", "Trainings")]
+    nav = "".join(f'<a href="#{k}">{v}</a>' for k, v in sections if k != "summary" or summary)
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)}</title><style>{CSS}</style></head><body>
+<button class="theme" type="button">◐ theme</button><div id="tip" role="tooltip"></div>
+<main>
+<h1>{esc(title)}</h1>
+<div class="muted">Dataset <b>{esc(project.dataset)}</b> · {len(trainings)} trainings ·
+generated {esc(now.strftime('%Y-%m-%d %H:%M'))} · code {esc((git.get('commit') or '')[:8] or 'unknown')}
+{esc(' + uncommitted changes' if git.get('dirty') else '')} · class 1 = {esc(pos)}, class 0 = {esc(neg)}</div>
+<nav>{nav}</nav>
+{stat_tiles(entries, names)}
+<div id="summary">{summary_html(summary)}</div>
+
+<h2 id="metrics">Metrics</h2>
+<p class="muted">Held-out test metrics are computed from each training's predictions file (threshold 0.5 where
+one is needed). ● marks the best value per cell type. Click a column to sort; hover a header for its meaning.</p>
+{metrics_table(entries, names, gen_datasets)}
+
+<h2 id="performance">Cross-validation vs held-out test</h2>
+<p class="muted">A wide spread between folds, or a test score far from the CV mean, means the estimate is
+unstable: with few subjects one or two patients move the AUC a lot.</p>
+{score_legend(bool(gen_datasets))}{series_legend(entries, names)}
+<div class="charts">{''.join(perf)}</div>
+
+<h2 id="roc">ROC curves on the held-out test set</h2>
+<div class="charts">{''.join(rocs) or '<p class="callout">No predictions files found.</p>'}</div>
+
+<h2 id="generalization">Generalisation to other cohorts</h2>
+{generalization_section(entries, names)}
+
+<h2 id="shap">SHAP: what the models use</h2>
+{shap_section(entries, names, pnames, pos, neg)}
+
+<h2 id="trainings">Trainings</h2>
+<div class="cards">{cards}</div>
+<footer>Made with <code>python -m bbtx.report</code> from the run records under
+<code>datasets/{esc(project.dataset)}/runs</code>. Every number comes from the training.json / evaluation.json
+records and the saved predictions and SHAP files.</footer>
+</main><script>{JS}</script></body></html>"""
+
+
+# =========================================================================== CLI
+
+def select_trainings(project: Project, ids: list[str], run_id: str | None,
+                     latest: int | None, finished_only: bool) -> list[Training]:
+    if ids:
+        return [project.find_training(None, tid, finished_only=False) for tid in ids]
+    pool = project.find_run(run_id=run_id).trainings() if run_id else project.trainings()
+    pool = [t for t in pool if t.results_by() and (t.finished or not finished_only)]
+    return pool[-latest:] if latest else pool
+
+
+def main(argv: list[str] | None = None) -> Path:
+    parser = argparse.ArgumentParser(prog="python -m bbtx.report", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("trainings", nargs="*", metavar="TRAINING_ID",
+                        help="trainings to compare, in this order (default: all with results)")
+    parser.add_argument("--run", metavar="RUN_ID", help="every training on this run")
+    parser.add_argument("--latest", type=int, metavar="N", help="only the N newest trainings")
+    parser.add_argument("--finished-only", action="store_true",
+                        help="leave out trainings that were never finished")
+    parser.add_argument("--cell-types", nargs="+", metavar="CELL_TYPE")
+    parser.add_argument("--title", default=None)
+    parser.add_argument("--summary", type=Path, metavar="FILE",
+                        help="text file with your takeaways, shown at the top")
+    parser.add_argument("--positive", default="AD", help="name of class 1 (default: AD)")
+    parser.add_argument("--negative", default="control", help="name of class 0 (default: control)")
+    parser.add_argument("--no-figures", action="store_true",
+                        help="do not embed the training-curve PNGs (smaller file)")
+    parser.add_argument("--out", type=Path, help="output .html (default: "
+                                                 "<dataset>/figures/reports/<time>_report.html)")
+    parser.add_argument("--location", help="name from bbtx/locations.py or a path")
+    parser.add_argument("--dataset", default=DEFAULT_DATASET)
+    args = parser.parse_args(argv)
+
+    project = Project.at(args.location, args.dataset)
+    try:
+        trainings = select_trainings(project, args.trainings, args.run, args.latest,
+                                     args.finished_only)
+    except (FileNotFoundError, ValueError) as e:
+        sys.exit(str(e))
+    entries = collect(trainings, args.cell_types)
+    if not entries:
+        sys.exit("No logged results found for these trainings"
+                 + (f" and cell types {args.cell_types}" if args.cell_types else "") + ".")
+
+    title = args.title or f"Training comparison · {project.dataset}"
+    page = render(project, entries, title=title, summary=args.summary,
+                  pos=args.positive, neg=args.negative, figures=not args.no_figures)
+    out = args.out or project.figures / "reports" / f"{provenance.now():%y%m%d_%H%M%S}_report.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    n = len({e.training.training_id for e in entries})
+    print(f"Report with {n} trainings, {len(entries)} training x cell type results: {out}")
+    return out
+
+
+if __name__ == "__main__":
+    main()
