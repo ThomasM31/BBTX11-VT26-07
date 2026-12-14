@@ -1398,7 +1398,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .card header{display:flex;align-items:center;gap:10px;margin-bottom:8px}.card h3{margin:0}
 .card dl{display:grid;grid-template-columns:90px 1fr;gap:3px 12px;margin:0;font-size:13.5px}
 .card dt{color:var(--muted-foreground)}.card dd{margin:0}
-.cts{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
+.cts{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}.cts.balanced>.ct{flex:0 1 calc((100% - (var(--cols) - 1) * 12px) / var(--cols))}
 .ct .kicker{display:block;margin-top:8px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted-foreground)}
 .ct>h4:first-child{margin-top:8px}.ct .kicker+h4{margin-top:2px}
 .ct{background:var(--background);border-radius:10px;padding:4px 14px 10px;flex:1 1 320px;max-width:440px;min-width:0;overflow-wrap:anywhere}
@@ -1432,6 +1432,12 @@ footer{margin-top:56px;font-size:12px;color:var(--muted-foreground)}
 """
 
 JS = """
+// cell type boxes: as many per row as fit, spread so every row holds the same number where possible
+const balance=box=>{const n=box.children.length,w=box.clientWidth;if(!n||!w)return;
+const fit=Math.max(1,Math.floor((w+12)/(320+12))),rows=Math.ceil(n/fit),cols=Math.ceil(n/rows);
+box.style.setProperty('--cols',cols);box.classList.add('balanced')};
+const ro=new ResizeObserver(es=>es.forEach(e=>balance(e.target)));
+document.querySelectorAll('.cts').forEach(b=>{balance(b);ro.observe(b)});
 const tip=document.getElementById('tip');
 document.addEventListener('mouseover',e=>{const t=e.target.closest('[data-tip]');if(!t){tip.style.opacity=0;return}
 tip.textContent=t.dataset.tip;tip.style.opacity=1});
