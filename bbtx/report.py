@@ -53,6 +53,10 @@ TOP_K = 20  # size of the top sets compared between trainings (Jaccard overlap)
 RANK_DEPTH = {"genes": 75, "pathways": 50}  # ranks deeper than this show as "not in top"
 
 CV_KEYS = [  # (mean key, std key, fold-scores key, label) as logged by the pipelines
+    # ROC AUC per outer fold, logged whatever the tuning metric was: preferred, so trainings
+    # tuned on accuracy compare with the rest. Older records only have nested_cv_* (below),
+    # which is in the training's eval_metric
+    ("nested_auc_mean", "nested_auc_std", "outer_aucs", "nested CV"),
     ("nested_cv_mean", "nested_cv_std", "outer_scores", "nested CV"),
     ("cv_score_mean", "cv_score_std", None, "CV"),
     ("cv_mean", "cv_std", "cv_scores", "CV"),
@@ -98,6 +102,7 @@ class Entry:
     logged: dict
     color: int = 0                       # palette slot of the training, 0 = gray
     cv_kind: str = ""
+    cv_metric: str = "roc_auc"           # the metric of cv_mean / folds
     cv_mean: float = math.nan
     cv_std: float = math.nan
     folds: list[float] = field(default_factory=list)
@@ -107,6 +112,28 @@ class Entry:
     gene_shap: pd.DataFrame | None = None          # gene, importance, direction
     pathway_shap: pd.DataFrame | None = None       # node, layer, weight, importance
     layered: pd.DataFrame | None = None            # shap_explanation_layered edges
+
+    @property
+    def cv_is_auc(self) -> bool:
+        return self.cv_metric == "roc_auc" and not math.isnan(self.cv_mean)
+
+    @property
+    def cv_auc(self) -> float:
+        """The CV estimate of the ROC AUC: the number to compare trainings by."""
+        return self.cv_mean if self.cv_is_auc else math.nan
+
+    @property
+    def oof(self) -> tuple[float, list | None]:
+        """Pooled out-of-fold AUC of a nested CV and its 95% bootstrap interval."""
+        return _num(self.logged.get("oof_auc")), self.logged.get("oof_auc_ci")
+
+    @property
+    def reference_auc(self) -> tuple[float, str]:
+        """The training's own AUC to hold an external AUC against: the CV estimate when
+        there is one, else the single held-out split."""
+        if self.cv_is_auc:
+            return self.cv_auc, f"{self.cv_kind} AUC"
+        return self.test_auc, "test AUC"
 
     @property
     def test_auc(self) -> float:
@@ -261,6 +288,9 @@ def _cv(entry: Entry) -> None:
     for mean_key, std_key, folds_key, kind in CV_KEYS:
         if mean_key in entry.logged:
             entry.cv_kind = kind
+            entry.cv_metric = ("roc_auc" if mean_key == "nested_auc_mean" else
+                               entry.logged.get("eval_metric") or entry.logged.get("hp_metric")
+                               or entry.training.settings.get("eval_metric") or "roc_auc")
             entry.cv_mean = _num(entry.logged.get(mean_key))
             entry.cv_std = _num(entry.logged.get(std_key))
             entry.folds = [_num(v) for v in entry.logged.get(folds_key) or []] if folds_key else []
@@ -388,7 +418,7 @@ def score_chart(entries: list[Entry], names: dict) -> str:
         svg.add(f'<text class="row-label" x="{left - 12}" y="{y + 4:.1f}" text-anchor="end">'
                 f'{esc(name)}</text>')
         g = [f'<g {_c(e.color)}>']
-        if not math.isnan(e.cv_mean):
+        if e.cv_is_auc:  # a CV score in another metric (accuracy) does not belong on this axis
             sd = 0 if math.isnan(e.cv_std) else e.cv_std
             lo, hi = max(0, e.cv_mean - sd), min(1, e.cv_mean + sd)
             tip = f"{name} · {e.cv_kind} {fmt(e.cv_mean)} ± {fmt(e.cv_std)}"
@@ -400,8 +430,11 @@ def score_chart(entries: list[Entry], names: dict) -> str:
             g.append(f'<circle class="cvmean" cx="{x(e.cv_mean):.1f}" cy="{y}" r="6" '
                      f'data-tip="{esc(tip)}"/>')
         if not math.isnan(e.test_auc):
+            ci = e.test.get("auc_ci")
+            ci_text = f" [{fmt(ci[0], 2)}, {fmt(ci[1], 2)}]" if ci else ""
             g.append(f'<path class="test" d="{_diamond(x(e.test_auc), y, 7)}" '
-                     f'data-tip="{esc(name)} · held-out test AUC {fmt(e.test_auc)}"/>')
+                     f'data-tip="{esc(name)} · held-out test AUC {fmt(e.test_auc)}{ci_text}, '
+                     f'one split of {e.test.get("n", "?")} subjects"/>')
         for gen in e.gens:
             auc = _num(gen.metrics.get("roc_auc"))
             if not math.isnan(auc):
@@ -780,7 +813,8 @@ def _confusion(cm: list[list[int]], pos: str, neg: str) -> str:
 
 
 METRIC_COLS = [  # key in Entry.test, header, tooltip
-    ("roc_auc", "Test AUC", "ROC AUC on the held-out test subjects"),
+    ("roc_auc", "Test AUC", "ROC AUC on the held-out test subjects, with its 95% bootstrap "
+                            "interval: one small split, so compare trainings by CV AUC"),
     ("average_precision", "AP", "average precision (area under precision-recall)"),
     ("balanced_accuracy", "Bal. acc.", "balanced accuracy at threshold 0.5"),
     ("f1", "F1", "F1 score at threshold 0.5"),
@@ -790,7 +824,10 @@ METRIC_COLS = [  # key in Entry.test, header, tooltip
 
 def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) -> str:
     head = ["Training", "Model", "Preprocessing", "Cell type", "CV AUC"]
-    head_tips = ["", "", "variant / params of the run", "", "mean ± sd over the outer folds"]
+    head_tips = ["", "", "variant / params of the run", "",
+                 "the estimate to compare trainings by: ROC AUC, mean ± sd over the outer "
+                 "folds; below it the pooled out-of-fold AUC with its 95% bootstrap interval. "
+                 "Highlighted: best per cell type"]
     for _, h, tip in METRIC_COLS:
         head.append(h)
         head_tips.append(tip)
@@ -800,16 +837,12 @@ def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) ->
         head.append(f"{ds} AUC")
         head_tips.append(f"ROC AUC of the model on {ds} (generalisation)")
 
-    # best value per column within each cell type
+    # best CV AUC within each cell type. Only the CV estimate is highlighted: the test
+    # and external columns are single small samples, whose maximum is mostly luck
     best: dict[tuple[str, str], float] = {}
     for e in entries:
-        vals = {"cv": e.cv_mean, **{k: _num(e.test.get(k)) for k, _, _ in METRIC_COLS}}
-        vals["roc_auc"] = e.test_auc
-        for ds in gen_datasets:
-            vals[ds] = _gen_auc(e, ds)
-        for k, v in vals.items():
-            if not math.isnan(v):
-                best[(e.cell_type, k)] = max(best.get((e.cell_type, k), -math.inf), v)
+        if not math.isnan(e.cv_auc):
+            best[(e.cell_type, "cv")] = max(best.get((e.cell_type, "cv"), -math.inf), e.cv_auc)
 
     def cell(e: Entry, key: str, value: float, text: str | None = None, extra: str = "") -> str:
         is_best = (not math.isnan(value) and len(entries) > 1
@@ -826,17 +859,33 @@ def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) ->
              f"<td>{esc(t.model.upper())}</td>",
              f'<td>{esc(t.run.variant)}<br><span class="muted">{esc(t.run.params)}</span></td>',
              f"<td>{esc(e.cell_type)}</td>"]
-        cv_text = (f"{fmt(e.cv_mean)} <span class='muted'>± {fmt(e.cv_std)}</span>"
-                   if not math.isnan(e.cv_mean) else "–")
-        r.append(cell(e, "cv", e.cv_mean, cv_text,
-                      f'<br><span class="muted">{esc(e.cv_kind)}'
-                      f'{f", {len(e.folds)} folds" if e.folds else ""}</span>' if e.cv_kind else ""))
+        if e.cv_is_auc:
+            cv_text = f"{fmt(e.cv_mean)} <span class='muted'>± {fmt(e.cv_std)}</span>"
+        elif not math.isnan(e.cv_mean):  # older nested CV records: only the tuning metric
+            cv_text = (f"<span class='muted' data-tip='no AUC was logged for this CV, only "
+                       f"{esc(e.cv_metric)}: rerun to compare it'>{esc(e.cv_metric)} "
+                       f"{fmt(e.cv_mean)} ± {fmt(e.cv_std)}</span>")
+        else:
+            cv_text = "–"
+        oof_auc, oof_ci = e.oof
+        sub = []
+        if not math.isnan(oof_auc):
+            sub.append(f"pooled {fmt(oof_auc)}" + (f" [{fmt(oof_ci[0], 2)}, {fmt(oof_ci[1], 2)}]"
+                                                   if oof_ci else ""))
+        if e.cv_kind:
+            sub.append(f'{esc(e.cv_kind)}{f", {len(e.folds)} folds" if e.folds else ""}')
+        r.append(cell(e, "cv", e.cv_auc, cv_text,
+                      "".join(f'<br><span class="muted">{t}</span>' for t in sub)))
         for k, _, _ in METRIC_COLS:
-            v = e.test_auc if k == "roc_auc" else _num(e.test.get(k))
+            if k == "roc_auc":
+                v = e.test_auc
+                text = _auc_ci(e.test) if e.test.get("roc_auc") is not None else None
+            else:
+                v, text = _num(e.test.get(k)), None
             warn = (' <span class="warn" data-tip="test_auc in training.json is '
                     f'{fmt(_num(e.logged.get("test_auc")))}, the predictions file gives '
                     f'{fmt(e.test.get("roc_auc"))}">⚠</span>') if k == "roc_auc" and e.auc_mismatch else ""
-            r.append(cell(e, k, v, extra=warn))
+            r.append(cell(e, k, v, text, extra=warn))
         r.append(f'<td class="num">{e.test["n_pos"]}/{e.test["n"]}</td>' if e.test
                  else '<td class="num">–</td>')
         for ds in gen_datasets:
@@ -860,14 +909,18 @@ def stat_tiles(entries: list[Entry], names: dict) -> str:
     trainings = {e.training.training_id for e in entries}
     tiles = [(str(len(trainings)), "trainings compared"),
              (str(len({e.cell_type for e in entries})), "cell types")]
-    with_test = [e for e in entries if not math.isnan(e.test_auc)]
-    if with_test:
-        b = max(with_test, key=lambda e: e.test_auc)
-        tiles.append((fmt(b.test_auc), f"best test AUC · {names[b.training.training_id]}, {b.cell_type}"))
-    with_cv = [e for e in entries if not math.isnan(e.cv_mean)]
+    # the CV estimate leads; no "best test AUC": the best of several single small splits
+    # is mostly the luckiest split. The best-CV model's test AUC is shown with its interval
+    with_cv = [e for e in entries if e.cv_is_auc]
     if with_cv:
-        b = max(with_cv, key=lambda e: e.cv_mean)
-        tiles.append((fmt(b.cv_mean), f"best CV AUC · {names[b.training.training_id]}, {b.cell_type}"))
+        b = max(with_cv, key=lambda e: e.cv_auc)
+        tiles.append((f"{fmt(b.cv_auc)} ± {fmt(b.cv_std, 2)}",
+                      f"best {b.cv_kind} AUC · {names[b.training.training_id]}, {b.cell_type}"))
+        if b.test.get("roc_auc") is not None:
+            ci = b.test.get("auc_ci")
+            tiles.append((fmt(b.test_auc),
+                          f"its held-out test AUC (one split, n={b.test.get('n')}"
+                          + (f", 95% CI {fmt(ci[0], 2)}–{fmt(ci[1], 2)}" if ci else "") + ")"))
     gens = [(e, g) for e in entries for g in e.gens if not math.isnan(_num(g.metrics.get("roc_auc")))]
     if gens:
         e, g = max(gens, key=lambda p: _num(p[1].metrics.get("roc_auc")))
@@ -928,12 +981,16 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
     for e in entries:
         for g in e.gens:
             auc = _num(g.metrics.get("roc_auc"))
-            delta = auc - e.test_auc if not (math.isnan(auc) or math.isnan(e.test_auc)) else math.nan
+            ref, ref_kind = e.reference_auc
+            delta = auc - ref if not (math.isnan(auc) or math.isnan(ref)) else math.nan
             cls = "neg-text" if delta < -0.05 else "pos-text" if delta > 0.05 else ""
+            ref_note = "" if e.cv_is_auc else ' <span class="muted" data-tip="no CV AUC logged: Δ is against the single test split">(test)</span>'
             rows.append(
                 f'<tr><td><i class="swatch" {_c(e.color)}></i>{esc(names[e.training.training_id])}</td>'
                 f'<td>{esc(e.cell_type)}</td><td>{esc(g.dataset)}</td>'
-                f'<td class="num">{fmt(e.test_auc)}</td><td class="num" data-sort="{auc}">{_auc_ci(g.metrics)}</td>'
+                f'<td class="num" data-sort="{ref}">{fmt(ref)}{ref_note}</td>'
+                f'<td class="num">{_auc_ci(e.test) if e.test.get("roc_auc") is not None else fmt(e.test_auc)}</td>'
+                f'<td class="num" data-sort="{auc}">{_auc_ci(g.metrics)}</td>'
                 f'<td class="num {cls}">{"" if math.isnan(delta) or delta < 0 else "+"}{fmt(delta)}</td>'
                 f'<td class="num">{_p(g.metrics.get("auc_p"))}</td>'
                 f'<td class="num">{fmt(_num(g.metrics.get("balanced_accuracy")))}</td>'
@@ -956,9 +1013,11 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
                      + ". Subjects every model gets wrong are worth a look (metadata, cell counts, "
                        "cell-type composition).</p>")
     return ('<div class="table-wrap"><table class="metrics sortable"><thead><tr><th>Training</th>'
-            '<th>Cell type</th><th>Cohort</th><th>ROSMAP test AUC</th>'
+            '<th>Cell type</th><th>Cohort</th>'
+            '<th data-tip="the CV estimate of the ROSMAP AUC (mean over the outer folds)">ROSMAP CV AUC</th>'
+            '<th data-tip="one held-out split, with its 95% bootstrap interval">ROSMAP test AUC</th>'
             '<th data-tip="AUC on the external cohort, with its 95% bootstrap interval">External AUC</th>'
-            '<th data-tip="external minus ROSMAP test AUC">Δ AUC</th>'
+            '<th data-tip="external minus ROSMAP CV AUC (minus test AUC where no CV AUC was logged)">Δ AUC</th>'
             f'<th data-tip="permutation test: chance of an AUC this high with shuffled labels ({N_RESAMPLE} shuffles)">p</th>'
             '<th>Bal. acc.</th><th>MCC</th>'
             '<th data-tip="calibration: lower is better; overconfident wrong predictions raise it">Log loss</th>'
@@ -1193,13 +1252,14 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
     state = _state(ev)
     cm = _confusion(m["cm"], pos, neg) if m.get("cm") else ""
     auc = _num(m.get("roc_auc"))
-    delta = auc - e.test_auc if not (math.isnan(auc) or math.isnan(e.test_auc)) else math.nan
+    ref, ref_kind = e.reference_auc
+    delta = auc - ref if not (math.isnan(auc) or math.isnan(ref)) else math.nan
     rows = []
     if not math.isnan(auc):
         rows.append(("AUC", _auc_ci(m), True))
         rows.append(("p", _p(m.get("auc_p"))))
         if not math.isnan(delta):
-            rows.append(("vs ROSMAP test", f'{"+" if delta >= 0 else ""}{fmt(delta, 2)}'))
+            rows.append((f"vs ROSMAP {ref_kind}", f'{"+" if delta >= 0 else ""}{fmt(delta, 2)}'))
     if "log_loss" in m:
         rows += [("bal. acc.", fmt(_num(m.get("balanced_accuracy")), 2)),
                  ("MCC", fmt(_num(m.get("mcc")), 2)),
@@ -1256,7 +1316,15 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
     for e in es:
         hp = [(k.removeprefix("hp_"), esc(fmt(e.logged[k]))) for k in HP_KEYS if k in e.logged]
         cm = _confusion(e.test["cm"], pos, neg) if e.test.get("cm") else ""
-        test = ([("test AUC", _auc_ci(e.test), True),
+        oof_auc, oof_ci = e.oof
+        cv = []
+        if e.cv_is_auc:
+            cv.append((f"{e.cv_kind} AUC", f"{fmt(e.cv_mean)} ± {fmt(e.cv_std, 2)}", True))
+        if not math.isnan(oof_auc):
+            cv.append(("pooled out-of-fold", fmt(oof_auc) + (
+                f' <span class="muted">[{fmt(oof_ci[0], 2)}, {fmt(oof_ci[1], 2)}]</span>'
+                if oof_ci else "")))
+        test = cv + ([("test AUC (one split)", _auc_ci(e.test)),
                  ("log loss", fmt(_num(e.test.get("log_loss")), 2)),
                  ("Brier", fmt(_num(e.test.get("brier")), 2))]
                 if e.test.get("roc_auc") is not None else [])
