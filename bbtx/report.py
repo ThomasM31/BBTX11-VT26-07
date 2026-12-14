@@ -905,11 +905,6 @@ def _p(value) -> str:
     return "–" if math.isnan(v) else f"{v:.3f}" if v >= 0.001 else "<0.001"
 
 
-def _calibration(metrics: dict) -> str:
-    return (f'log loss {fmt(_num(metrics.get("log_loss")), 2)} · '
-            f'Brier {fmt(_num(metrics.get("brier")), 2)}')
-
-
 def _always_wrong(entries: list[Entry]) -> dict[str, list[tuple[str, int, int]]]:
     """Per cohort: subjects misclassified by every evaluation that lists subjects."""
     by_cohort: dict[str, list[dict]] = {}
@@ -1175,6 +1170,21 @@ def _cohort_run(g: Generalization) -> str:
     return " · ".join(bits)
 
 
+def _kv(rows: list[tuple], cls: str = "") -> str:
+    """Label / value pairs as a small grid; values are HTML. A third item True: the value takes
+    the rest of the row (in a two-pairs-per-row grid)."""
+    return (f'<dl class="kv {cls}">' + "".join(
+        f'<dt>{esc(r[0])}</dt><dd{" class=wide" if len(r) > 2 and r[2] else ""}>{r[1]}</dd>'
+        for r in rows) + '</dl>') if rows else ""
+
+
+def _file_line(label: str, path: Path | None) -> str:
+    """A file name on one line, cut with … when long; the whole name on hover."""
+    if path is None:
+        return f'<p class="file muted">no {esc(label)} file found</p>'
+    return f'<p class="file muted" data-tip="{esc(path.name)}">{esc(label)}: {esc(path.name)}</p>'
+
+
 def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
     m = g.metrics
     ev = g.evaluation
@@ -1182,26 +1192,30 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
     cm = _confusion(m["cm"], pos, neg) if m.get("cm") else ""
     auc = _num(m.get("roc_auc"))
     delta = auc - e.test_auc if not (math.isnan(auc) or math.isnan(e.test_auc)) else math.nan
-    lines = []
+    rows = []
     if not math.isnan(auc):
-        lines.append(f'AUC {_auc_ci(m)} · p {_p(m.get("auc_p"))}'
-                     + ("" if math.isnan(delta) else
-                        f' <span class="muted">({"+" if delta >= 0 else ""}{fmt(delta, 2)} vs ROSMAP test)</span>'))
+        rows.append(("AUC", _auc_ci(m), True))
+        rows.append(("p", _p(m.get("auc_p"))))
+        if not math.isnan(delta):
+            rows.append(("vs ROSMAP test", f'{"+" if delta >= 0 else ""}{fmt(delta, 2)}'))
     if "log_loss" in m:
-        lines.append(f'bal. acc. {fmt(_num(m.get("balanced_accuracy")), 2)} · '
-                     f'MCC {fmt(_num(m.get("mcc")), 2)} · {_calibration(m)}')
+        rows += [("bal. acc.", fmt(_num(m.get("balanced_accuracy")), 2)),
+                 ("MCC", fmt(_num(m.get("mcc")), 2)),
+                 ("log loss", fmt(_num(m.get("log_loss")), 2)),
+                 ("Brier", fmt(_num(m.get("brier")), 2))]
+    lines = []
     wrong = m.get("wrong")
     if wrong is not None:
         label = lambda y: pos if y == 1 else neg  # noqa: E731
-        lines.append(f'misclassified ({len(wrong)}): ' + (", ".join(
+        lines.append(f'<span class="muted">misclassified ({len(wrong)}):</span> ' + (", ".join(
             f'{esc(sub)} <span class="muted">({esc(label(y))}, p={prob:.2f})</span>'
             for sub, y, prob in wrong) or "none"))
     if ev.info.get("note"):
-        lines.append(f'note: {esc(ev.info["note"])}')
+        lines.append(f'<span class="muted">note:</span> {esc(ev.info["note"])}')
     lines.append(_cohort_run(g))
     return (f'<div class="ct gen"><h4>{esc(g.dataset)} · {esc(e.cell_type)} {_state_badge(state)}</h4>'
-            f'{cm}' + "".join(f'<p class="small">{line}</p>' for line in lines)
-            + f'<p class="small muted">evaluation {esc(ev.evaluation_id)}</p></div>')
+            f'{cm}{_kv(rows, "pairs")}' + "".join(f'<p class="small">{line}</p>' for line in lines)
+            + f'<p class="file muted">evaluation {esc(ev.evaluation_id)}</p></div>')
 
 
 def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
@@ -1238,15 +1252,16 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
 
     per_ct = []
     for e in es:
-        hp = " · ".join(f"{k.removeprefix('hp_')} {fmt(e.logged[k])}" for k in HP_KEYS if k in e.logged)
+        hp = [(k.removeprefix("hp_"), esc(fmt(e.logged[k]))) for k in HP_KEYS if k in e.logged]
         cm = _confusion(e.test["cm"], pos, neg) if e.test.get("cm") else ""
-        src = (f'<span class="muted">predictions: {esc(e.prediction_file.name)}</span>'
-               if e.prediction_file else '<span class="muted">no predictions file found</span>')
-        test = (f'<p class="small">test AUC {_auc_ci(e.test)} · {_calibration(e.test)}</p>'
-                if e.test.get("roc_auc") is not None else "")
-        per_ct.append(f'<div class="ct"><h4>{esc(e.cell_type)}</h4>{cm}{test}'
-                      f'<p class="small">{esc(hp) or "<span class=muted>no hyperparameters logged</span>"}</p>'
-                      f'<p class="small">{src}</p></div>')
+        test = ([("test AUC", _auc_ci(e.test), True),
+                 ("log loss", fmt(_num(e.test.get("log_loss")), 2)),
+                 ("Brier", fmt(_num(e.test.get("brier")), 2))]
+                if e.test.get("roc_auc") is not None else [])
+        per_ct.append(f'<div class="ct"><h4>{esc(e.cell_type)}</h4>{cm}{_kv(test, "pairs")}'
+                      + (f'<p class="kv-title">hyperparameters</p>{_kv(hp, "pairs")}' if hp else
+                         '<p class="small muted">no hyperparameters logged</p>')
+                      + _file_line("predictions", e.prediction_file) + '</div>')
     gens = [_generalization_box(e, g, pos, neg) for e in es for g in e.gens]
     figs = ""
     if figures:
@@ -1385,14 +1400,18 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .cts{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
 .ct .kicker{display:block;margin-top:8px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted-foreground)}
 .ct>h4:first-child{margin-top:8px}.ct .kicker+h4{margin-top:2px}
-.ct{background:var(--background);border-radius:10px;padding:4px 12px 8px;flex:1 1 260px;max-width:380px;min-width:0;overflow-wrap:anywhere}
+.ct{background:var(--background);border-radius:10px;padding:4px 14px 10px;flex:1 1 300px;max-width:420px;min-width:0;overflow-wrap:anywhere}
 .label{font-size:11px;font-weight:600;letter-spacing:.05em;color:var(--muted-foreground)}
 .badge{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;padding:2px 9px;border-radius:100px;background:var(--badge-draft-bg);color:var(--badge-draft-fg)}
 .badge.failed{background:var(--badge-rejected-bg);color:var(--badge-rejected-fg)}
 .badge.unfinished{background:var(--badge-pending-bg);color:var(--badge-pending-fg)}
 table.cm{border-collapse:collapse;font-size:12px;margin:6px 0}
-.cm th{font-weight:500;color:var(--muted-foreground);padding:3px 8px;text-align:left}
-.cm td{text-align:center;padding:4px 14px;min-width:64px;border:1px solid var(--border);font-variant-numeric:tabular-nums}
+.cm th{font-weight:500;color:var(--muted-foreground);padding:3px 8px;text-align:left;white-space:nowrap}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 10px;margin:8px 0;font-size:12.5px}.kv.pairs{grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr)}.kv dt{color:var(--muted-foreground)}.kv dd.wide{grid-column:span 3}.kv dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kv-title{margin:10px 0 -2px;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted-foreground)}
+.file{font-size:11.5px;margin:8px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cm tr:first-child th+th{text-align:center;width:84px;max-width:84px;overflow:hidden;text-overflow:ellipsis}
+.cm td{text-align:center;padding:4px 6px;width:84px;min-width:84px;max-width:84px;height:46px;box-sizing:border-box;border:1px solid var(--border);font-variant-numeric:tabular-nums}
 .cm td{background:color-mix(in srgb,var(--q2) var(--a),#ffffff);color:#191919}
 .card h4.sub{margin:18px 0 8px}
 .cm td b{display:block;font-weight:600;font-size:13px}.cm td span{display:block;font-size:11px;opacity:.8}
@@ -1403,7 +1422,7 @@ details{margin-top:10px}summary{cursor:pointer;color:var(--primary);font-size:13
 figure{margin:0;max-width:480px}figure img{max-width:100%;border-radius:8px;border:1px solid var(--border);background:#fff}
 figcaption{font-size:11px;color:var(--muted-foreground)}
 #tip{position:fixed;pointer-events:none;background:var(--foreground);color:var(--card);font-size:12.5px;padding:6px 9px;
-border-radius:6px;max-width:340px;opacity:0;transition:opacity .08s;z-index:9}
+border-radius:6px;max-width:min(420px,calc(100vw - 16px));overflow-wrap:anywhere;opacity:0;transition:opacity .08s;z-index:9}
 .theme{position:fixed;top:12px;right:14px;background:var(--card);color:var(--foreground);border:1px solid var(--border);
 border-radius:99px;padding:4px 12px;font-size:12.5px;cursor:pointer}
 footer{margin-top:56px;font-size:12px;color:var(--muted-foreground)}
@@ -1417,7 +1436,7 @@ document.addEventListener('mouseover',e=>{const t=e.target.closest('[data-tip]')
 tip.textContent=t.dataset.tip;tip.style.opacity=1});
 document.addEventListener('mousemove',e=>{const r=tip.getBoundingClientRect();
 let x=e.clientX+14,y=e.clientY+14;if(x+r.width>innerWidth-8)x=e.clientX-r.width-14;if(y+r.height>innerHeight-8)y=e.clientY-r.height-14;
-tip.style.left=x+'px';tip.style.top=y+'px'});
+tip.style.left=Math.max(8,x)+'px';tip.style.top=Math.max(8,y)+'px'});
 document.querySelectorAll('table.sortable').forEach(tb=>{tb.querySelectorAll('th').forEach((th,i)=>{th.addEventListener('click',()=>{
 const body=tb.tBodies[0];const rows=[...body.rows];const val=r=>{const c=r.cells[i];const v=c.dataset.sort??c.textContent.trim();
 const n=parseFloat(v);return isNaN(n)?v:n};
