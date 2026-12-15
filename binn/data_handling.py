@@ -848,6 +848,87 @@ def evaluate_model(model, test_loader, device, metric: Metric):
 
     return probs, targets, metric(targets, probs)
 
+
+def auc_with_ci(y_true, y_prob, n_boot: int = 2000, seed: int = 0) -> dict:
+    """ROC AUC with its 95% bootstrap interval (resampling subjects).
+
+    A single AUC on a few dozen subjects can be far from the model's real performance:
+    report the interval with it.
+    """
+    y_true = np.asarray(y_true).astype(int)
+    y_prob = np.asarray(y_prob).astype(float)
+    if len(np.unique(y_true)) < 2:
+        return {"auc": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"), "n": len(y_true)}
+    rng = np.random.default_rng(seed)
+    boot = []
+    for _ in range(n_boot):
+        i = rng.integers(0, len(y_true), len(y_true))
+        if len(np.unique(y_true[i])) == 2:  # skip resamples with one class only
+            boot.append(roc_auc_score(y_true[i], y_prob[i]))
+    return {"auc": float(roc_auc_score(y_true, y_prob)),
+            "ci_low": float(np.percentile(boot, 2.5)),
+            "ci_high": float(np.percentile(boot, 97.5)),
+            "n": int(len(y_true))}
+
+
+def outer_fold_frame(val_adata, probs, targets, fold: int) -> pd.DataFrame:
+    """One outer fold's predictions on its untouched validation subjects.
+
+    The loader was made with shuffle=False, so rows follow val_adata.obs_names.
+    """
+    return pd.DataFrame({"subject": val_adata.obs_names.to_numpy(), "fold": fold,
+                         "y_true": np.asarray(targets).astype(int), "y_prob": probs})
+
+
+def nested_cv_result(outer_scores, oof: pd.DataFrame, eval_metric: str) -> dict:
+    """What a nested CV estimates, for training.json: the headline numbers of a training.
+
+    nested_cv_*  : the outer-fold scores in eval_metric (the metric the tuning optimised)
+    nested_auc_* : ROC AUC per outer fold, whatever eval_metric was, so trainings tuned on
+                   different metrics can be compared, and with the external cohorts
+    oof_auc_*    : ROC AUC of all out-of-fold predictions pooled (every training subject
+                   predicted once, by a model that never saw it), with a 95% bootstrap CI.
+                   This is the estimate to report; the held-out test AUC is one small split.
+    """
+    outer_aucs = [float(roc_auc_score(g.y_true, g.y_prob)) if g.y_true.nunique() == 2
+                  else float("nan") for _, g in oof.groupby("fold", sort=True)]
+    pooled = auc_with_ci(oof.y_true, oof.y_prob)
+    return {
+        "eval_metric": eval_metric,
+        "nested_cv_mean": float(np.mean(outer_scores)),
+        "nested_cv_std": float(np.std(outer_scores)),
+        "outer_scores": [float(s) for s in outer_scores],
+        "nested_auc_mean": float(np.nanmean(outer_aucs)),
+        "nested_auc_std": float(np.nanstd(outer_aucs)),
+        "outer_aucs": outer_aucs,
+        "oof_auc": pooled["auc"],
+        "oof_auc_ci": [pooled["ci_low"], pooled["ci_high"]],
+        "oof_n": pooled["n"],
+    }
+
+
+def test_result(y_true, y_prob) -> dict:
+    """The held-out test AUC with its bootstrap CI: a single split, so a noisy number."""
+    t = auc_with_ci(y_true, y_prob)
+    return {"test_auc": t["auc"], "test_auc_ci": [t["ci_low"], t["ci_high"]], "test_n": t["n"]}
+
+
+def print_estimates(result: dict) -> None:
+    """Headline first: the nested CV estimate; the single held-out split after it."""
+    ci = result.get("oof_auc_ci") or [float("nan")] * 2
+    print(f"Nested CV AUC (estimate to report): {result['nested_auc_mean']:.3f} "
+          f"± {result['nested_auc_std']:.3f} over {len(result['outer_aucs'])} outer folds; "
+          f"pooled out-of-fold {result['oof_auc']:.3f} [{ci[0]:.2f}, {ci[1]:.2f}], "
+          f"n={result['oof_n']}")
+    if result.get("eval_metric") != "roc_auc":
+        print(f"Nested CV {result['eval_metric']} (tuning metric): "
+              f"{result['nested_cv_mean']:.3f} ± {result['nested_cv_std']:.3f}")
+    if "test_auc" in result:
+        tci = result.get("test_auc_ci") or [float("nan")] * 2
+        print(f"Held-out test AUC (one split, n={result.get('test_n')}): "
+              f"{result['test_auc']:.3f} [{tci[0]:.2f}, {tci[1]:.2f}]")
+
+
 def run_CV_nested(
     adata,
     in_features: int,
@@ -864,13 +945,16 @@ def run_CV_nested(
     save_path=None, 
     data_info='', 
     time=''
-    ) -> tuple[np.ndarray, list[dict]]:
+    ) -> tuple[np.ndarray, list[dict], pd.DataFrame]:
+    """Nested CV. Returns the outer-fold scores (in eval_metric), the hyperparameters
+    chosen per outer fold, and the out-of-fold predictions (subject, fold, y_true, y_prob):
+    pass the last to nested_cv_result."""
 
     metric = get_metric(eval_metric)
 
     y = adata.obs['AD_status'].values.astype(float)
     outer = StratifiedKFold(n_splits=k_outer, shuffle=True, random_state=0)
-    outer_score, chosen = [], []
+    outer_score, chosen, oof = [], [], []
 
     for fold, (tr, va) in enumerate(outer.split(np.zeros(len(y)), y)):
         outer_train, outer_val, = adata[tr].copy(), adata[va].copy()
@@ -897,17 +981,18 @@ def run_CV_nested(
             save_path=save_path, data_info=f'{data_info}_outer{fold}', time=time)
 
         # evaluate once on the untouched outer fold
-        _, _, score = evaluate_model(
-            model, 
-            make_annloader(outer_val, batch_size, shuffle=False), 
+        probs, targets, score = evaluate_model(
+            model,
+            make_annloader(outer_val, batch_size, shuffle=False),
             device, metric=metric)
-        
+
         outer_score.append(score)
         chosen.append(best)
+        oof.append(outer_fold_frame(outer_val, probs, targets, fold))
         print(f'Outer fold {fold+1}: score {eval_metric} = {score:.4f}, params={best}')
 
     print(f"Nested CV Score ({eval_metric}): {np.mean(outer_score):.4f} +/- {np.std(outer_score):.4f}")
-    return np.array(outer_score), chosen
+    return np.array(outer_score), chosen, pd.concat(oof, ignore_index=True)
 
 
 def hyperparameter_tuning_optuna(adata, 

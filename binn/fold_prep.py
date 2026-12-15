@@ -57,13 +57,16 @@ def run_CV_nested_HVG_sel(
     save_path = None, 
     data_info = '', 
     time = ''
-    ) -> tuple[np.ndarray, list[dict]]:
+    ) -> tuple[np.ndarray, list[dict], pd.DataFrame]:
+    """Nested CV with gene selection inside each outer fold. Returns the outer-fold scores
+    (in eval_metric), the hyperparameters chosen per outer fold, and the out-of-fold
+    predictions (subject, fold, y_true, y_prob): pass the last to dh.nested_cv_result."""
 
     metric = dh.get_metric(eval_metric)
     subj = adata.obs[['subject', 'label']].drop_duplicates().reset_index(drop=True)
 
     outer = StratifiedKFold(n_splits=k_outer, shuffle=True, random_state=0)
-    outer_score, chosen = [], []
+    outer_score, chosen, oof = [], [], []
 
     for fold, (tr, va) in enumerate(outer.split(subj, subj['label'])):
         tr_cells = adata[adata.obs['subject'].isin(subj['subject'].iloc[tr])]
@@ -100,14 +103,15 @@ def run_CV_nested_HVG_sel(
             save_path=save_path, data_info=f'{data_info}_outer{fold}', time=time)
 
         # evaluate once on the untouched outer fold
-        _, _, score = dh.evaluate_model(
+        probs, targets, score = dh.evaluate_model(
             model, 
             dh.make_annloader(data['val'], batch_size, shuffle=False), 
             device, metric=metric)
         
         outer_score.append(score)
         chosen.append({**best, 'n_genes': in_features, 'layers': layers_list})
+        oof.append(dh.outer_fold_frame(data['val'], probs, targets, fold))
         print(f'Outer fold {fold+1}: score {eval_metric} = {score:.4f}, params={best}, genes={in_features}, layers={layers_list}')
 
     print(f"Nested CV Score ({eval_metric}): {np.mean(outer_score):.4f} +/- {np.std(outer_score):.4f}")
-    return np.array(outer_score), chosen
+    return np.array(outer_score), chosen, pd.concat(oof, ignore_index=True)
