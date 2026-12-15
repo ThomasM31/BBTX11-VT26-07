@@ -130,27 +130,41 @@ def gene_level_shap(
 
 
 def layerwise_shap(model, X_train_tensor, X_test_tensor, masks, device):
+    """Activation x gradient attribution of every BINN node, one row per mask edge.
+
+    Columns (see bbtx.shap_flow):
+        SHAP_Weight      mean over patients of a_i * d out / d a_i (signed; the node's
+                         direction, repeated on each of its edges)
+        Node_Importance  mean over patients of |a_i * d out / d a_i|
+        Edge_Importance  mean over patients of |a_i * W_ji * d out / d z_j|, z_j the
+                         target's pre-activation. Per patient the signed edge terms of a
+                         node add up to its a_i * d out / d a_i, so this is the part of
+                         the node's attribution that goes through the edge.
+    """
     model.eval()
     all_edges = []
-    
+
     # 1. Keep the whole chain connected
     current_x = X_test_tensor.clone().detach().to(device).requires_grad_(True)
-    
-    activations = []
-    
+
+    activations = []   # input of each layer (layer 0 = genes)
+    pre_acts = []      # each layer's linear output z
+    weights = []       # each layer's masked weight, (targets, sources)
+
     # 2. Forward Pass WITHOUT detaching
     for i, layer in enumerate(model.model_layers):
-        # Instead of detaching, we keep the current_x in the chain
-        # and tell PyTorch to save its gradient during backward
-        current_x.retain_grad() 
+        current_x.retain_grad()
         activations.append(current_x)
 
         mask = getattr(model, f'mask_{i}')
         masked_weight = layer.weight * (mask.t() if mask.shape != layer.weight.shape else mask)
+        weights.append(masked_weight.detach())
 
         # Compute next layer
         current_x = F.linear(current_x, masked_weight, layer.bias)
-        
+        current_x.retain_grad()
+        pre_acts.append(current_x)
+
         if i < len(model.model_layers) - 1:
             current_x = model.layer_norms[i](current_x)
             current_x = model.activation_fn(current_x)
@@ -162,41 +176,36 @@ def layerwise_shap(model, X_train_tensor, X_test_tensor, masks, device):
 
     # 4. Importance Calculation
     for i in range(len(masks)):
-        mask_key = f'df{i}'
-        current_mask = masks[mask_key]
-        
-        # --- RESTORED VARIABLES ---
+        current_mask = masks[f'df{i}']
         sources = current_mask.index.tolist()
         targets = current_mask.columns.tolist()
-        # --------------------------
 
-        act = activations[i]
-        if act.grad is not None:
-            # Importance = Mean absolute value of (Activation * Gradient)
-            #importance_scores = (act * act.grad).abs().mean(dim=0).cpu().detach().numpy()
-            importance_scores = (act * act.grad).mean(dim=0).cpu().detach().numpy()
-        else:
+        act, z = activations[i], pre_acts[i]
+        if act.grad is None or z.grad is None:
             logging.warning(f"No gradients for layer {i}!")
-            importance_scores = np.zeros(len(sources))
+            signed = node_abs = np.zeros(len(sources))
+            edge_abs = np.zeros((len(sources), len(targets)))
+        else:
+            contrib = (act * act.grad).detach()
+            signed = contrib.mean(dim=0).cpu().numpy()
+            node_abs = contrib.abs().mean(dim=0).cpu().numpy()
+            # mean_p |a_pi W_ji g_pj| = |W_ji| * mean_p |a_pi| |g_pj|
+            a_g = act.detach().abs().t() @ z.grad.detach().abs() / act.shape[0]  # (sources, targets)
+            edge_abs = (weights[i].abs().t() * a_g).cpu().numpy()
 
-        # Map to Sankey DataFrame
-        for s_idx, source_name in enumerate(sources):
-            weight = importance_scores[s_idx]
-            
-            # Find active connections in the adjacency mask
-            active_targets_mask = current_mask.iloc[s_idx] != 0
-            active_target_names = current_mask.columns[active_targets_mask].tolist()
-            
-            for target_name in active_target_names:
-                all_edges.append({
-                    'Source': source_name,
-                    'Target': target_name,
-                    'SHAP_Weight': float(weight),
-                    'Source_Layer': i,
-                    'Target_Layer': i + 1
-                })
+        # Map to Sankey DataFrame: the edges of the adjacency mask
+        rows, cols = np.nonzero(current_mask.to_numpy() != 0)
+        all_edges.append(pd.DataFrame({
+            'Source': np.asarray(sources, dtype=object)[rows],
+            'Target': np.asarray(targets, dtype=object)[cols],
+            'SHAP_Weight': signed[rows].astype(float),
+            'Node_Importance': node_abs[rows].astype(float),
+            'Edge_Importance': edge_abs[rows, cols].astype(float),
+            'Source_Layer': i,
+            'Target_Layer': i + 1,
+        }))
 
-    return pd.DataFrame(all_edges)
+    return pd.concat(all_edges, ignore_index=True)
 
 def plot_gene_level_shap(training, cell_type:str):
     shap_df = pd.read_csv(training.shap / f'real_shap_values_{cell_type}.csv')
