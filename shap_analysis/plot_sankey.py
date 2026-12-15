@@ -12,6 +12,7 @@ hv.extension('bokeh')
 
 
 from bbtx import Project
+from bbtx.shap_flow import node_flows, read_gene_importance
 
 # Global configuration and directory setup
 # (data location from the BBTX_LOCATION / BBTX_DATA_ROOT environment variable)
@@ -151,12 +152,21 @@ def plot_sankey(
         filename: Path | str = 'sankey_diagram.html', 
         is_subnetwork_plot: bool =False, 
         output_node_label: str ='Output Node',
-        no_labels: bool = False
+        no_labels: bool = False,
+        gene_importance: pd.Series | None = None,
         ):
+    """gene_importance: mean |SHAP| per gene (bbtx.shap_flow.read_gene_importance); the
+    genes are then ranked and sized as in the gene-level SHAP plots."""
     logging.info(f"Starting Sankey plot generation with n_top={n_top}")
     
-    df = df.copy()
-    df['Abs_Weight'] = df['SHAP_Weight'].abs()
+    # one importance per node, split over its edges (a node counts once, however
+    # many pathways it feeds)
+    df = node_flows(df, gene_importance)
+    df['Abs_Weight'] = df['flow']
+    # split the signed weight the same way, so sums over a node's edges give its weight
+    degree = df.groupby(['Source', 'Source_Layer'])['flow'].transform('size')
+    share = (df['flow'] / df['node_importance']).where(df['node_importance'] > 0, 1.0 / degree)
+    df['SHAP_Weight'] = df['SHAP_Weight'] * share
 
     df['Source'] = df['Source'] + "_L" + df['Source_Layer'].astype(str)
     df['Target'] = df['Target'] + "_L" + df['Target_Layer'].astype(str)
@@ -186,10 +196,9 @@ def plot_sankey(
     # Pre-calculate the Top-N biological nodes for EVERY layer first
     top_nodes_by_layer = {}
     for layer in sorted(df['layer'].unique()):
-        # Importance is sum of Abs_Weight for any node appearing in this layer (Source or Target)
-        # But usually, we care about the Source importance for the flow
+        # A node's own importance, not summed over its edges
         layer_df = df[df['layer'] == layer]
-        importance = layer_df.groupby('Source')['Abs_Weight'].sum().sort_values(ascending=False)
+        importance = layer_df.groupby('Source')['node_importance'].first().sort_values(ascending=False)
         top_nodes_by_layer[layer] = set(importance.head(n_top).index.tolist())
 
     final_edges: list[pd.DataFrame] = []
@@ -241,7 +250,8 @@ def plot_sankey(
     # Vectorized grouping
     s_net = df_final.groupby('Source')['SHAP_Weight'].sum()
     t_net = df_final.groupby('Target')['SHAP_Weight'].sum()
-    node_net = s_net.add(t_net, fill_value=0).reset_index()
+    # a node's own weight is on its outgoing edges; the output node has only incoming
+    node_net = s_net.combine_first(t_net).reset_index()
     node_net.columns = ['index', 'net_weight']
 
     logging.info("Node weights calculated. Merging absolute importance...")
@@ -292,7 +302,7 @@ def plot_sankey(
         lambda x: get_color(x['net_weight'], x['index']), axis=1
     )
     df_final['edge_color'] = df_final.apply(
-        lambda row: get_color(row['SHAP_Weight'], row['Source']), axis=1
+        lambda row: get_color(s_net[row['Source']], row['Source']), axis=1  # the source's weight
     )
 
     # Sorting
@@ -442,6 +452,9 @@ def plot_downstream_gene(training, cell_type: str, gene: str, n_top: int, save_p
 
 def plot_top_n(training, cell_type: str, n_top: int):
     shap_data = pd.read_pickle(training.shap / f'shap_explanation_layered_{cell_type}.pkl')
-    plot_sankey(shap_data, n_top, training.figures / f'sankey_top_{n_top}.html', output_node_label='AD')
+    # rank and size the genes by the gene-level SHAP, as in the beeswarm and violin plots
+    genes = read_gene_importance(training.shap, cell_type)
+    plot_sankey(shap_data, n_top, training.figures / f'sankey_top_{n_top}_{cell_type}.html',
+                output_node_label='AD', gene_importance=genes)
 
 
