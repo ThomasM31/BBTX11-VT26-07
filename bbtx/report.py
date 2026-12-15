@@ -401,7 +401,13 @@ def _auc_axis(svg: Svg, x0: float, w: float, y_top: float, y_bottom: float,
             f'text-anchor="middle">{esc(title)}</text>')
 
 
-def score_chart(entries: list[Entry], names: dict) -> str:
+def _gen_tone(dataset: str, gen_datasets: list[str]) -> str:
+    """CSS class of an external cohort, the same in every chart and card: first green
+    (g0), second orange (g1)."""
+    return f"g{gen_datasets.index(dataset) % 2}" if dataset in gen_datasets else ""
+
+
+def score_chart(entries: list[Entry], names: dict, gen_datasets: list[str]) -> str:
     """Per training: fold scores, CV mean ± sd, held-out test AUC, external AUC."""
     row, left, right, top = 34, 210, 30, 12
     w_plot = 400
@@ -448,23 +454,24 @@ def score_chart(entries: list[Entry], names: dict) -> str:
         for gen in e.gens:
             auc = _num(gen.metrics.get("roc_auc"))
             if not math.isnan(auc):
-                g.append(f'<rect class="gen" x="{x(auc) - 5:.1f}" y="{y - 5}" width="10" height="10" '
+                g.append(f'<rect class="gen {_gen_tone(gen.dataset, gen_datasets)}" x="{x(auc) - 5:.1f}" y="{y - 5}" width="10" height="10" '
                          f'rx="2" data-tip="{esc(name)} · {esc(gen.dataset)} AUC {fmt(auc)}"/>')
         g.append("</g>")
         svg.add("".join(g))
     return str(svg)
 
 
-def score_legend(has_gen: bool) -> str:
+def score_legend(gen_datasets: list[str]) -> str:
     items = [
         '<svg width="14" height="14"><circle class="fold" cx="7" cy="7" r="4" style="--c:var(--muted-foreground)"/></svg> CV fold',
         '<svg width="34" height="14"><line class="range" x1="2" x2="32" y1="7" y2="7" style="--c:var(--muted-foreground)"/>'
         '<circle class="cvmean" cx="17" cy="7" r="5" style="--c:var(--muted-foreground)"/></svg> CV mean ± sd',
         f'<svg width="16" height="16"><path class="test" d="{_diamond(8, 8, 7)}" style="--c:var(--muted-foreground)"/></svg> held-out test',
     ]
-    if has_gen:
-        items.append('<svg width="14" height="14"><rect class="gen" x="2" y="2" width="10" height="10" rx="2" '
-                     'style="--c:var(--muted-foreground)"/></svg> external cohort')
+    for ds in gen_datasets:  # outline: the training's colour; fill: the cohort's
+        items.append(f'<svg width="14" height="14"><rect class="gen {_gen_tone(ds, gen_datasets)}" '
+                     f'x="2" y="2" width="10" height="10" rx="2" style="--c:var(--muted-foreground)"/>'
+                     f'</svg> external cohort {esc(ds)}')
     return '<div class="legend">' + "".join(f"<span>{i}</span>" for i in items) + "</div>"
 
 
@@ -822,9 +829,9 @@ def _figure(path: Path) -> str:
             f'<figcaption>{esc(path.name)}</figcaption></figure>')
 
 
-def _confusion(cm: list[list[int]], pos: str, neg: str) -> str:
+def _confusion(cm: list[list[int]], pos: str, neg: str, tone: str = "") -> str:
     """2x2 confusion matrix with counts and the share of each true class (row), shaded
-    white to blue by that share."""
+    white to blue by that share (to green / orange with tone "g0" / "g1")."""
     (tn, fp), (fn, tp) = cm
 
     def cell(count: int, total: int, true: str, pred: str) -> str:
@@ -838,7 +845,7 @@ def _confusion(cm: list[list[int]], pos: str, neg: str) -> str:
                 f'<b>{count}</b><span>{pct}</span></td>')
 
     n_neg, n_pos = tn + fp, fn + tp
-    return (f'<table class="cm"><tr><th></th><th>pred. {esc(neg)}</th><th>pred. {esc(pos)}</th></tr>'
+    return (f'<table class="cm {tone}"><tr><th></th><th>pred. {esc(neg)}</th><th>pred. {esc(pos)}</th></tr>'
             f'<tr><th>true {esc(neg)} <span class="muted">({n_neg})</span></th>'
             f'{cell(tn, n_neg, neg, neg)}{cell(fp, n_neg, neg, pos)}</tr>'
             f'<tr><th>true {esc(pos)} <span class="muted">({n_pos})</span></th>'
@@ -1301,11 +1308,13 @@ def _file_line(label: str, path: Path | None) -> str:
     return f'<p class="file muted" data-tip="{esc(path.name)}">{esc(label)}: {esc(path.name)}</p>'
 
 
-def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
+def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str,
+                        gen_datasets: list[str]) -> str:
     m = g.metrics
     ev = g.evaluation
     state = _state(ev)
-    cm = _confusion(m["cm"], pos, neg) if m.get("cm") else ""
+    tone = _gen_tone(g.dataset, gen_datasets)
+    cm = _confusion(m["cm"], pos, neg, tone) if m.get("cm") else ""
     auc = _num(m.get("roc_auc"))
     ref, ref_kind = e.reference_auc
     delta = auc - ref if not (math.isnan(auc) or math.isnan(ref)) else math.nan
@@ -1336,7 +1345,7 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str) -> str:
 
 
 def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
-                  figures: bool, pnames: dict) -> str:
+                  figures: bool, pnames: dict, gen_datasets: list[str]) -> str:
     info = t.info
     created = info.get("created")
     created = created if isinstance(created, dict) else {}
@@ -1387,7 +1396,7 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
                       + (f'<p class="kv-title">hyperparameters</p>{_kv(hp, "pairs")}' if hp else
                          '<p class="small muted">no hyperparameters logged</p>')
                       + _file_line("predictions", e.prediction_file) + '</div>')
-    gens = [_generalization_box(e, g, pos, neg) for e in es for g in e.gens]
+    gens = [_generalization_box(e, g, pos, neg, gen_datasets) for e in es for g in e.gens]
     figs = ""
     if figures:
         started = t.settings.get("started_as") or ""
@@ -1429,7 +1438,7 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
 
 
 CSS = """
-:root{color-scheme:light;--background:#faf8f5;--card:#ffffff;--secondary:#f0ebe3;--border:#ddd5cb;
+:root{--gen0:#2e9e4f;--gen1:#e8820c;color-scheme:light;--background:#faf8f5;--card:#ffffff;--secondary:#f0ebe3;--border:#ddd5cb;
 --foreground:#2c2824;--muted-foreground:#716761;--primary:#197775;
 --badge-pending-bg:#fef0dc;--badge-pending-fg:#8c3e00;--badge-rejected-bg:#fee2e2;--badge-rejected-fg:#991b1b;--badge-draft-bg:#ede8e1;--badge-draft-fg:#6b6056;
 --s0:#9c9c9c;--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;
@@ -1500,7 +1509,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .fold{fill:var(--c);fill-opacity:.35;stroke:var(--c);stroke-width:1}
 .cvmean{fill:var(--card);stroke:var(--c);stroke-width:2.5}
 .test{fill:var(--c);stroke:var(--card);stroke-width:2}
-.gen{fill:var(--card);stroke:var(--c);stroke-width:2.5}
+.gen{fill:var(--card);stroke:var(--c);stroke-width:2.5}.gen.g0{fill:var(--gen0)}.gen.g1{fill:var(--gen1)}
 .roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round}
 .hit{fill:none;stroke:transparent;stroke-width:12}
 .hl-panel.focus .series:not(.on) .roc{stroke:var(--neu);opacity:.45}.series.on .roc{stroke-width:3}
@@ -1539,7 +1548,8 @@ table.cm{border-collapse:collapse;font-size:12px;margin:6px 0}
 .file{font-size:11.5px;margin:8px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cm tr:first-child th+th{text-align:center;width:84px;max-width:84px;padding:3px 2px;overflow:hidden;text-overflow:ellipsis}
 .cm td{text-align:center;padding:4px 6px;width:84px;min-width:84px;max-width:84px;height:46px;box-sizing:border-box;border:1px solid var(--border);font-variant-numeric:tabular-nums}
-.cm td{background:color-mix(in srgb,var(--q2) var(--a),#ffffff);color:#191919}
+.cm td{background:color-mix(in srgb,var(--cm-tone,var(--q2)) var(--a),#ffffff);color:#191919}
+.cm.g0{--cm-tone:var(--gen0)}.cm.g1{--cm-tone:var(--gen1)}
 .card h4.sub{margin:18px 0 8px}
 .cm td b{display:block;font-weight:600;font-size:13px}.cm td span{display:block;font-size:11px;opacity:.8}
 .callout{background:var(--card);border:1px dashed var(--border);border-radius:10px;padding:12px 16px;color:var(--muted-foreground)}
@@ -1619,7 +1629,7 @@ def render(project: Project, entries: list[Entry], *, title: str, summary: Path 
     perf = []
     for ct in cell_types:
         es = [e for e in entries if e.cell_type == ct]
-        perf.append(f'<div class="panel"><h3>{esc(ct)}</h3>{score_chart(es, names)}</div>')
+        perf.append(f'<div class="panel"><h3>{esc(ct)}</h3>{score_chart(es, names, gen_datasets)}</div>')
     rocs = []
     for ct in cell_types:
         es = [e for e in entries if e.cell_type == ct and "roc" in e.test]
@@ -1628,7 +1638,7 @@ def render(project: Project, entries: list[Entry], *, title: str, summary: Path 
                         f'{series_legend(es, names, lambda e: "AUC " + fmt(e.test["roc_auc"]), True)}</div>')
 
     cards = "".join(training_card(t, [e for e in entries if e.training is t], names[t.training_id],
-                                  pos, neg, figures, pnames) for t in trainings)
+                                  pos, neg, figures, pnames, gen_datasets) for t in trainings)
     now = provenance.now()
     git = (provenance.context().get("git") or {})
     sections = [("summary", "Takeaways"), ("metrics", "Metrics"), ("performance", "CV vs test"),
@@ -1656,7 +1666,7 @@ one is needed). <br> ● marks the best value per cell type. Click a column to s
 <h2 id="performance">Cross-validation vs held-out test</h2>
 <p class="muted">A wide spread between folds, or a test score far from the CV mean, means the estimate is
 unstable: with few subjects one or two patients move the AUC a lot.</p>
-{score_legend(bool(gen_datasets))}{series_legend(entries, names)}
+{score_legend(gen_datasets)}{series_legend(entries, names)}
 <div class="charts perf">{''.join(perf)}</div>
 
 <h2 id="roc">ROC curves on the held-out test set</h2>
