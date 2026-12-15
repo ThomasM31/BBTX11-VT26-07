@@ -425,7 +425,7 @@ def score_legend(gen_datasets: list[str]) -> str:
         '<circle class="cvmean" cx="17" cy="7" r="5" style="--c:var(--muted-foreground)"/></svg> CV mean ± sd',
         f'<svg width="16" height="16"><path class="test" d="{_diamond(8, 8, 7)}" style="--c:var(--muted-foreground)"/></svg> held-out test',
     ]
-    for ds in gen_datasets:  # outline: the training's colour; fill: the cohort's
+    for ds in gen_datasets:  # hollow square outlined in the cohort's colour
         items.append(f'<svg width="14" height="14"><rect class="gen {_gen_tone(ds, gen_datasets)}" '
                      f'x="2" y="2" width="10" height="10" rx="2" style="--c:var(--muted-foreground)"/>'
                      f'</svg> external cohort {esc(ds)}')
@@ -1386,7 +1386,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .fold{fill:var(--c);fill-opacity:.35;stroke:var(--c);stroke-width:1}
 .cvmean{fill:var(--card);stroke:var(--c);stroke-width:2.5}
 .test{fill:var(--c);stroke:var(--card);stroke-width:2}
-.gen{fill:var(--card);stroke:var(--c);stroke-width:2.5}.gen.g0{fill:var(--gen0)}.gen.g1{fill:var(--gen1)}
+.gen{fill:var(--card);stroke:var(--c);stroke-width:2.5}.gen.g0{stroke:var(--gen0)}.gen.g1{stroke:var(--gen1)}
 .roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round}
 .hit{fill:none;stroke:transparent;stroke-width:12}
 .hl-panel.focus .series:not(.on) .roc{stroke:var(--neu);opacity:.45}.series.on .roc{stroke-width:3}
