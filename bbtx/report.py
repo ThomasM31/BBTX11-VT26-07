@@ -1387,8 +1387,9 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
         if not math.isnan(oof_auc):
             cv.append(("pooled out-of-fold", fmt(oof_auc) + (
                 f' <span class="muted">[{fmt(oof_ci[0], 2)}, {fmt(oof_ci[1], 2)}]</span>'
-                if oof_ci else "")))
-        test = cv + ([("test AUC (one split)", _auc_ci(e.test)),
+                if oof_ci else ""), True))
+        # an AUC with its interval is too long to share a row with another pair
+        test = cv + ([("test AUC (one split)", _auc_ci(e.test), True),
                  ("log loss", fmt(_num(e.test.get("log_loss")), 2)),
                  ("Brier", fmt(_num(e.test.get("brier")), 2))]
                 if e.test.get("roc_auc") is not None else [])
@@ -1544,6 +1545,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 table.cm{border-collapse:collapse;font-size:12px;margin:6px 0}
 .cm th{font-weight:500;color:var(--muted-foreground);padding:3px 8px;text-align:left;white-space:nowrap}
 .kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 10px;margin:8px 0;font-size:12.5px}.kv.pairs{grid-template-columns:repeat(4,max-content);column-gap:8px}.kv.pairs dd{padding-right:14px}.kv dt{color:var(--muted-foreground)}.kv dd.wide{grid-column:span 3}.kv dd{margin:0;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ct{container-type:inline-size}@container (max-width:400px){.kv.pairs{grid-template-columns:max-content 1fr}.kv.pairs dd{padding-right:0}.kv dd.wide{grid-column:auto}}
 .kv-title{margin:10px 0 -2px;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted-foreground)}
 .file{font-size:11.5px;margin:8px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cm tr:first-child th+th{text-align:center;width:84px;max-width:84px;padding:3px 2px;overflow:hidden;text-overflow:ellipsis}
