@@ -43,6 +43,7 @@ import pandas as pd
 from bbtx import provenance
 from bbtx.locations import REPO_ROOT
 from bbtx.paths import DEFAULT_DATASET, Evaluation, Project, Training
+from bbtx.shap_flow import LAYERED_COLUMNS, check_top_genes, node_flows, node_table, top_nodes
 
 TOP_GENES = 10
 TOP_PATHWAYS = 10
@@ -269,19 +270,15 @@ def _layered(folder: Path, cell_type: str) -> pd.DataFrame | None:
     if path is None:
         return None
     df = pd.read_pickle(path)  # the project's own output
-    cols = {"Source", "Target", "SHAP_Weight", "Source_Layer", "Target_Layer"}
-    return df if isinstance(df, pd.DataFrame) and cols <= set(df.columns) else None
+    return df if isinstance(df, pd.DataFrame) and LAYERED_COLUMNS <= set(df.columns) else None
 
 
 def _pathway_shap(df: pd.DataFrame | None) -> pd.DataFrame | None:
     if df is None:
         return None
-    nodes = (df.groupby(["Source", "Source_Layer"], as_index=False)["SHAP_Weight"].first()
-               .rename(columns={"Source": "node", "Source_Layer": "layer",
-                                "SHAP_Weight": "weight"}))
+    nodes = node_table(df)  # the importance the Sankey ranks by
     nodes = nodes[nodes["layer"] >= 1]  # layer 0 = genes, shown from the gene-level SHAP
-    nodes["importance"] = nodes["weight"].abs()
-    return nodes.sort_values("importance", ascending=False).reset_index(drop=True)
+    return nodes.reset_index(drop=True)
 
 
 def _cv(entry: Entry) -> None:
@@ -644,19 +641,24 @@ def jaccard_heatmap(entries: list[Entry], names: dict, sets: list[set], kind: st
 OTHER, OUTPUT = "\0other", "\0output"
 
 
-def sankey_flows(df: pd.DataFrame, n_top: int = SANKEY_TOP) -> tuple[pd.DataFrame, pd.DataFrame]:
+def sankey_flows(df: pd.DataFrame, n_top: int = SANKEY_TOP,
+                 gene_shap: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Flows through the BINN as shap_analysis/plot_sankey.py builds them.
 
-    Per layer the n_top sources by summed |SHAP weight| keep their own node, the rest
-    merge into "other"; each layer's flow is normalised to 1. Returns (nodes, links):
-    nodes has node, layer, weight (signed, the node's own SHAP weight), value;
-    links has source, target (both (node, layer) tuples), value, weight.
+    Per layer the n_top sources by importance (one value per node, see bbtx.shap_flow)
+    keep their own node, the rest merge into "other"; a node's importance is split over
+    its edges and each layer's flow is normalised to 1. With gene_shap (the report's
+    gene table) the genes take its mean |SHAP| and are signed by its direction, so they
+    are the genes of the "Top genes" bars. Returns (nodes, links): nodes has node,
+    layer, weight (signed: the node's SHAP weight, for genes with gene_shap the
+    expression/SHAP correlation), importance, value; links has source, target (both
+    (node, layer) tuples) and value.
     """
-    d = df[["Source", "Target", "SHAP_Weight", "Source_Layer", "Target_Layer"]].copy()
-    d["abs"] = d["SHAP_Weight"].abs()
+    genes = None if gene_shap is None else gene_shap.set_index("gene")
+    d = node_flows(df, None if genes is None else genes["importance"])
     out_layer = int(d["Target_Layer"].max())
-    keep = {int(layer): set(g.groupby("Source")["abs"].sum().nlargest(n_top).index)
-            for layer, g in d.groupby("Source_Layer")}
+    keep = {layer: set(names) for layer, names in
+            top_nodes(df, n_top, None if genes is None else genes["importance"]).items()}
 
     def node(name, layer):
         layer = int(layer)
@@ -666,22 +668,28 @@ def sankey_flows(df: pd.DataFrame, n_top: int = SANKEY_TOP) -> tuple[pd.DataFram
 
     d["s"] = [node(n, l) for n, l in zip(d["Source"], d["Source_Layer"])]
     d["t"] = [node(n, l) for n, l in zip(d["Target"], d["Target_Layer"])]
-    total = d.groupby("Source_Layer")["abs"].transform("sum").replace(0, np.nan)
-    d["value"] = (d["abs"] / total).fillna(0)
-    links = (d.groupby(["s", "t"], sort=False)
-               .agg(value=("value", "sum"), weight=("SHAP_Weight", "sum")).reset_index()
+    total = d.groupby("Source_Layer")["flow"].transform("sum").replace(0, np.nan)
+    d["value"] = (d["flow"] / total).fillna(0)
+    links = (d.groupby(["s", "t"], sort=False).agg(value=("value", "sum")).reset_index()
                .rename(columns={"s": "source", "t": "target"}))
     links = links[links["value"] > 0]
 
     own = d.groupby("s")["SHAP_Weight"].first()  # every edge of a node carries its weight
+    imp = d.groupby("s")["node_importance"].first()
+    if genes is not None:
+        for name, direction in genes["direction"].items():
+            if (name, 0) in own.index:
+                own[(name, 0)] = direction
     out_v = links.groupby("source")["value"].sum()
     in_v = links.groupby("target")["value"].sum()
     keys = list(dict.fromkeys(list(links["source"]) + list(links["target"])))
+    named = [k[0] not in (OTHER, OUTPUT) for k in keys]
     nodes = pd.DataFrame({
         "key": keys,
         "node": [k[0] for k in keys],
         "layer": [k[1] for k in keys],
-        "weight": [own.get(k, math.nan) if k[0] not in (OTHER, OUTPUT) else math.nan for k in keys],
+        "weight": [own.get(k, math.nan) if n else math.nan for k, n in zip(keys, named)],
+        "importance": [imp.get(k, math.nan) if n else math.nan for k, n in zip(keys, named)],
         "value": [max(out_v.get(k, 0), in_v.get(k, 0)) for k in keys],
     })
     nodes["other"] = nodes["node"] == OTHER
@@ -691,9 +699,9 @@ def sankey_flows(df: pd.DataFrame, n_top: int = SANKEY_TOP) -> tuple[pd.DataFram
 
 
 def sankey_chart(df: pd.DataFrame, pnames: dict, pos: str, label: str,
-                 n_top: int = SANKEY_TOP) -> str:
+                 n_top: int = SANKEY_TOP, gene_shap: pd.DataFrame | None = None) -> str:
     """Layered SHAP flow from genes through pathway layers to the output, as an SVG."""
-    nodes, links = sankey_flows(df, n_top)
+    nodes, links = sankey_flows(df, n_top, gene_shap)
     if nodes.empty:
         return ""
     layers = sorted(nodes["layer"].unique())
@@ -744,15 +752,22 @@ def sankey_chart(df: pd.DataFrame, pnames: dict, pos: str, label: str,
         t = pos_xy[links.at[i, "target"]]
         y1s[i] = t[1] + t[4]
         t[4] += links.at[i, "value"] * scale
+    def sign_cls(key, w) -> str:
+        if key[0] == OTHER or math.isnan(w):
+            return "neu"
+        if key[1] == 0 and gene_shap is not None:  # a correlation, as in the gene bars
+            return "pos" if w > 0.1 else "neg" if w < -0.1 else "neu"
+        return "pos" if w > 0 else "neg"
+
+    sign = dict(zip(nodes["key"], nodes["weight"]))
     for i in links.sort_values("value").index:  # big flows on top
         src, tgt = links.at[i, "source"], links.at[i, "target"]
-        v, w = links.at[i, "value"], links.at[i, "weight"]
+        v, w = links.at[i, "value"], sign.get(src, math.nan)
         h = max(v * scale, 0.6)
         x0, x1 = pos_xy[src][0] + node_w, pos_xy[tgt][0]
         y0, y1, xm = y0s[i], y1s[i], (x0 + x1) / 2
-        cls = "neu" if src[0] == OTHER else "pos" if w > 0 else "neg"
-        tip = (f"{title(src[0])} → {title(tgt[0])}: {v:.1%} of the layer {src[1]} flow, "
-               f"SHAP weight {fmt(w)}")
+        cls = sign_cls(src, w)
+        tip = f"{title(src[0])} → {title(tgt[0])}: {v:.1%} of the layer {src[1]} flow"
         svg.add(f'<path class="sk-link {cls}" d="M{x0:.1f},{y0:.1f} C{xm:.1f},{y0:.1f} {xm:.1f},{y1:.1f} '
                 f'{x1:.1f},{y1:.1f} V{y1 + h:.1f} C{xm:.1f},{y1 + h:.1f} {xm:.1f},{y0 + h:.1f} '
                 f'{x0:.1f},{y0 + h:.1f} Z" data-tip="{esc(tip)}"/>')
@@ -760,10 +775,15 @@ def sankey_chart(df: pd.DataFrame, pnames: dict, pos: str, label: str,
     for r in nodes.itertuples():
         x, y, h = pos_xy[r.key][:3]
         full = title(r.node)
-        cls = ("neu" if math.isnan(r.weight) else "pos" if r.weight > 0 else "neg")
+        cls = sign_cls(r.key, r.weight)
         ident = "" if r.node in (OTHER, OUTPUT) or full == r.node else f" ({r.node})"
-        tip = (f"{full}{ident}, layer {r.layer}: {r.value:.1%} of the flow"
-               + ("" if math.isnan(r.weight) else f", SHAP weight {fmt(r.weight)}"))
+        if r.layer == 0 and gene_shap is not None:
+            extra = (f", mean |SHAP| {fmt(r.importance)}"
+                     + ("" if math.isnan(r.weight) else f", corr(expression, SHAP) {fmt(r.weight, 2)}"))
+        else:
+            extra = (("" if math.isnan(r.importance) else f", importance {fmt(r.importance)}")
+                     + ("" if math.isnan(r.weight) else f", SHAP weight {fmt(r.weight)}"))
+        tip = f"{full}{ident}, layer {r.layer}: {r.value:.1%} of the flow{extra}"
         svg.add(f'<rect class="sk-node {cls}" x="{x:.1f}" y="{y:.1f}" width="{node_w}" '
                 f'height="{h:.1f}" rx="2" data-tip="{esc(tip)}"/>')
         if r.layer == last:
@@ -1063,21 +1083,43 @@ def shap_entry(e: Entry, name: str, pnames: dict, pos: str) -> str:
             top = grp.head(TOP_PATHWAYS)
             rows = [(pnames.get(r.node, r.node), r.importance, float(np.sign(r.weight)),
                      f"{pnames.get(r.node, r.node)} ({r.node}), layer {layer}: "
-                     f"SHAP weight {fmt(r.weight)}")
+                     f"importance {fmt(r.importance)}, SHAP weight {fmt(r.weight)}")
                     for r in top.itertuples()]
             out.append(f'<div><h4>Layer {layer}: top {len(rows)} pathways</h4>'
                        + bar_chart(rows, f"Top pathways in layer {layer}, {name}",
-                                   "|SHAP weight|") + "</div>")
+                                   "importance") + "</div>")
     out.append("</div>")
     if e.layered is not None:
-        chart = sankey_chart(e.layered, pnames, pos, f"SHAP flow through the network, {name}")
+        chart = sankey_chart(e.layered, pnames, pos, f"SHAP flow through the network, {name}",
+                             gene_shap=e.gene_shap)
+        mismatch = _sankey_gene_mismatch(e)
+        if mismatch:
+            out.append(f'<p class="muted small">{esc(mismatch)}</p>')
         if chart:
             out.append(f'<h4>Flow through the network: top {SANKEY_TOP} nodes per layer</h4>'
-                       f'<p class="muted small">Band width: share of each layer\'s |SHAP '
-                       f'weight|; colour: sign of the source node\'s weight (grey = the '
-                       f'other nodes of that layer merged). Hover for names and values.</p>'
+                       f'<p class="muted small">Band width: share of each layer\'s total '
+                       f'importance, each node counted once and split over its edges; the '
+                       f'genes are those of the bars above (mean |SHAP|). Colour: as in the '
+                       f'bars; grey = the other nodes of that layer merged. Hover for names '
+                       f'and values.</p>'
                        f'<div class="sankey">{chart}</div>')
     return "".join(out)
+
+
+def _sankey_gene_mismatch(e: Entry) -> str:
+    """A note when the Sankey's top genes are not the top genes of the gene-level SHAP."""
+    if e.layered is None or e.gene_shap is None:
+        return ""
+    imp = e.gene_shap.set_index("gene")["importance"]
+    only_bars, only_sankey = check_top_genes(e.layered, imp, SANKEY_TOP)
+    if not only_bars and not only_sankey:
+        return ""
+    msg = (f"{e.training.training_id} {e.cell_type}: the Sankey's top {SANKEY_TOP} genes differ "
+           f"from the gene-level SHAP (only in the bars: {', '.join(only_bars) or '-'}; "
+           f"only in the Sankey: {', '.join(only_sankey) or '-'}). These genes have no "
+           f"edge in the layered SHAP table.")
+    print(f"bbtx.report: {msg}", file=sys.stderr)
+    return msg
 
 
 def _chip(text: str, direction: float, tip: str) -> str:
@@ -1094,7 +1136,7 @@ def shap_preview(e: Entry, pnames: dict, n_genes: int = 3) -> str:
                         for r in e.gene_shap.head(n_genes).itertuples())
         parts.append(f'<span class="pv"><span class="muted">top genes</span>{chips}</span>')
     if e.pathway_shap is not None and len(e.pathway_shap):
-        r = e.pathway_shap.iloc[0]  # sorted by |weight| over all layers
+        r = e.pathway_shap.iloc[0]  # sorted by importance over all layers
         name = pnames.get(r.node, r.node)
         parts.append(f'<span class="pv"><span class="muted">top pathway</span>'
                      + _chip(name, float(np.sign(r.weight)),
@@ -1118,8 +1160,8 @@ def shap_section(entries: list[Entry], names: dict, pnames: dict, pos: str, neg:
     compared = sum(e.gene_shap is not None for e in with_shap) >= 2 or \
         sum(e.pathway_shap is not None for e in with_shap) >= 2
     out = [f'<p class="muted">Which genes and pathways the models rely on, and how far they agree. '
-           f'Genes are ranked by mean |SHAP| over the test subjects; pathways by the |SHAP weight| '
-           f'of each BINN node, all layers together. '
+           f'Genes are ranked by mean |SHAP| over the test subjects; pathways by the importance '
+           f'(activation × gradient) of each BINN node, all layers together. '
            f'SHAP values exist for {len(with_shap)} training × cell type result'
            f'{"s" if len(with_shap) != 1 else ""}; each one\'s top genes, pathways and network '
            f'flow are in its card under Trainings: {links}.</p>']
