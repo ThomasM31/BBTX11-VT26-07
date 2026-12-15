@@ -415,8 +415,21 @@ def score_chart(entries: list[Entry], names: dict) -> str:
     for i, e in enumerate(entries):
         y = top + row * i + row / 2
         name = names[e.training.training_id]
-        svg.add(f'<text class="row-label" x="{left - 12}" y="{y + 4:.1f}" text-anchor="end">'
+        # no CV mark on this AUC axis: say why under the name, rather than leave it out silently
+        why = ""
+        if not e.cv_is_auc:
+            if not math.isnan(e.cv_mean):  # older records of trainings tuned on another metric
+                why = (f"CV {e.cv_metric} {fmt(e.cv_mean, 2)} ± {fmt(e.cv_std, 2)}, no AUC",
+                       f"{name} · this training logged its CV score only in {e.cv_metric}, "
+                       f"which is not an AUC: rerun it to get the nested CV AUC")
+            else:
+                why = ("no CV score logged", f"{name} · no cross-validation score in training.json")
+        label_y = y + (-2 if why else 4)
+        svg.add(f'<text class="row-label" x="{left - 12}" y="{label_y:.1f}" text-anchor="end">'
                 f'{esc(name)}</text>')
+        if why:
+            svg.add(f'<text class="value" x="{left - 12}" y="{y + 11:.1f}" text-anchor="end" '
+                    f'data-tip="{esc(why[1])}">{esc(why[0])}</text>')
         g = [f'<g {_c(e.color)}>']
         if e.cv_is_auc:  # a CV score in another metric (accuracy) does not belong on this axis
             sd = 0 if math.isnan(e.cv_std) else e.cv_std
