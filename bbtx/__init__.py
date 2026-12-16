@@ -3,4 +3,14 @@
 from bbtx.locations import LOCATIONS, resolve_root
 from bbtx.paths import Evaluation, Project, Run, Training
 
-__all__ = ["LOCATIONS", "Evaluation", "Project", "Run", "Training", "resolve_root"]
+import sys as _sys
+
+# in Jupyter / IPython: Tab completes run / training ids and dataset names (bbtx/completion.py)
+if "IPython" in _sys.modules:
+    try:
+        from bbtx import completion as _completion
+        _completion.register()
+    except Exception:  # never let completion break the import
+        pass
+
+__all__ =["LOCATIONS", "Evaluation", "Project", "Run", "Training", "resolve_root"]
