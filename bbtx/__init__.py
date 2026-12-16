@@ -10,7 +10,8 @@ if "IPython" in _sys.modules:
     try:
         from bbtx import completion as _completion
         _completion.register()
-    except Exception:  # never let completion break the import
-        pass
+    except Exception as _e:  # never let completion break the import, but say why it is off
+        import warnings as _warnings
+        _warnings.warn(f"bbtx id completion is off: {type(_e).__name__}: {_e}", stacklevel=2)
 
 __all__ =["LOCATIONS", "Evaluation", "Project", "Run", "Training", "resolve_root"]

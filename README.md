@@ -319,6 +319,28 @@ python -m bbtx --training TRAINING_ID --evaluation                   # its lates
 
 All commands accept `--location` and `--dataset`.
 
+### Completing ids in notebooks
+No need to look up ids in the folders: type any part of one inside the quotes (a label,
+a user name, part of the date; case is ignored) and ask for completions. In VS Code that
+is **Ctrl+Space**, in JupyterLab **Tab**.
+```python
+TRAINING_ID = "mito       # -> "261212_143005_isabell_mito10"
+GEN_DATASET = "           # -> every dataset folder, e.g. "gse157827"
+run = project.find_run(run_id="1203
+!python -m bbtx.report mito
+```
+What is offered depends on the variable name: `...DATASET` gives datasets, `...TRAINING...`
+training ids, `...EVAL...` evaluation ids, `...RUN...` run ids (`RUN_ID`, `GEN_RUN_ID`,
+`run_id=`), `...PARAMS` and `...VARIANT` the run settings and pipelines. Any other string
+gets all ids containing what you typed.
+
+- **Run the cell that creates `project` first.** The ids come from its data root.
+- **It turns on by itself** when a notebook imports `bbtx`. If it can't (e.g. IPython
+  older than 8.6), `import bbtx` prints a warning saying why.
+- **New folders appear within 10 seconds.** Asking for completions never creates folders.
+
+Details are in [bbtx/completion.py](bbtx/completion.py).
+
 ## Migrating data from the old layout
 Data from before `bbtx` (`processed_data/completed/...`, `PathwayData/...`,
 `figures/...`, `results/...`) can be moved into the new layout with
