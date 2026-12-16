@@ -1577,8 +1577,9 @@ details.shap>:last-child{margin-bottom:14px}
 .tile .big{font-size:28px;font-weight:650;font-variant-numeric:tabular-nums}.tile .muted{font-size:12.5px}
 .table-wrap{overflow-x:auto;background:var(--card);border-radius:12px}
 .miss{width:auto}.miss th{position:static;vertical-align:bottom}.miss .gs{border-left:1px solid var(--border)}
-.miss th.vt{padding:6px 3px}.miss th.vt span{writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;font-weight:500}
-.miss td.dot{text-align:center;padding:5px 3px;min-width:18px}.miss td{padding:5px 8px}
+.miss th.vt,.miss td.dot{width:24px;min-width:24px;max-width:24px;padding:5px 0;text-align:center}
+.miss th.vt span{display:inline-block;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;font-weight:500}
+.miss td.dot .d{display:block;margin:0 auto}.miss td{padding:5px 8px}
 .d{display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:-1px}.d.fp{background:var(--pos)}.d.fn{background:var(--neg)}
 .cnt{display:inline-block;width:40px;height:6px;border-radius:3px;background:var(--secondary);margin-right:6px;vertical-align:1px;overflow:hidden}
 .cnt i{display:block;height:100%;background:var(--muted-foreground)}
