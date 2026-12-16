@@ -1095,15 +1095,16 @@ def _miss_grid(title: str, models: list[tuple], names: dict, pos: str, neg: str,
     if suffix:
         note.append(f'cell types without “{esc(suffix)}”')
     note = "; ".join(note)
-    return (f'<div class="miss-grid"><h4>{title}</h4>'
+    return ('<div class="miss-grid">' + (f'<h4>{title}</h4>' if title else "")
             + (f'<p class="muted small">{note[:1].upper() + note[1:]}.</p>' if note else "")
             + '<div class="table-wrap"><table class="metrics miss"><thead>' + head1 + head2
             + '</thead><tbody>' + "".join(body) + '</tbody></table></div></div>')
 
 
 def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
-                          neg: str = "control") -> str:
-    """One grid for the held-out test set, then one per generalisation cohort."""
+                          neg: str = "control", dataset: str = "training") -> str:
+    """The training dataset's held-out test subjects, then, apart (other subjects), one grid
+    per generalisation cohort."""
     order = {}
     for e in entries:
         order.setdefault(e.training.training_id, len(order))
@@ -1117,16 +1118,15 @@ def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
                 out.append((e, *aw))
         return out
 
-    grids = []
     test = models(lambda e: [e.test] if e.test else [])
-    if test:
-        grids.append(_miss_grid("Held-out test set", test, names, pos, neg,
-                                "not in this training's test split"))
+    test_grid = (_miss_grid("", test, names, pos, neg,
+                            "not in this training's test split") if test else "")
+    grids = []
     for d in sorted({g.dataset for e in entries for g in e.gens}):
         cohort = models(lambda e: [g.metrics for g in e.gens if g.dataset == d])
         if cohort:
             grids.append(_miss_grid(esc(d), cohort, names, pos, neg, "not predicted on this cohort"))
-    if not grids:
+    if not grids and not test_grid:
         return ('<p class="callout">No subject-level predictions found: the predictions files '
                 'need a subject column.</p>')
     return ('<p class="muted">One grid per data set: a dot where a model gets the subject wrong '
@@ -1136,7 +1136,12 @@ def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
             f'subject predicted {esc(pos)}. <i class="d fn"></i> FN: false negative, an {esc(pos)} '
             f'subject predicted {esc(neg)}. <i class="na"></i> the model did not predict this '
             'subject (on the test set: a different split). Subjects no model gets wrong are not '
-            'listed.</p><div class="miss-grids">' + "".join(grids) + '</div>')
+            'listed.</p>'
+            + (f'<h3>{esc(dataset)} held-out test subjects</h3><div class="miss-grids">{test_grid}</div>'
+               if test_grid else "")
+            + ('<h3>Generalisation cohorts</h3><p class="muted small">Other subjects than the '
+               f'{esc(dataset)} test set: one grid per cohort.</p>'
+               f'<div class="miss-grids">{"".join(grids)}</div>' if grids else ""))
 
 
 def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
@@ -1809,7 +1814,7 @@ unstable: with few subjects one or two patients move the AUC a lot.</p>
 {generalization_section(entries, names, pos, neg)}
 
 <h2 id="misclassified">Misclassified subjects</h2>
-{misclassified_section(entries, names, pos, neg)}
+{misclassified_section(entries, names, pos, neg, project.dataset)}
 
 <h2 id="trainings">Trainings</h2>
 <div class="cards">{cards}</div>
