@@ -237,11 +237,56 @@ def prediction_metrics(df: pd.DataFrame) -> dict:
     return out
 
 
-def _read_predictions(path: Path | None) -> dict:
+def _split_subjects(path: Path, y_true: np.ndarray,
+                    label_map: dict | None = None) -> list[str] | None:
+    """The subjects behind the rows of a predictions file that has no subject column, from
+    the test split preprocessing saved. The BINN notebooks predict the split's patients in
+    the order rollup_to_patient_level gives them (subjects sorted, labels outside label_map
+    dropped) unless the file is already one row per patient. None unless the count and every
+    label match the predictions, so a wrong file can never mislabel a subject."""
+    label_map = {"NCI": 0, "AD": 1} if label_map is None else label_map
+    if not path.exists():
+        return None
+    try:
+        import anndata as ad
+
+        adata = ad.read_h5ad(path, backed="r")  # obs only: X stays on disk
+        obs = adata.obs.copy()
+        adata.file.close()
+    except Exception as e:
+        print(f"bbtx.report: could not read {path}: {e}", file=sys.stderr)
+        return None
+    names = obs.index.astype(str)
+    if names.is_unique:                          # already one row per patient, in order
+        subjects = list(names)
+        if "AD_status" in obs:
+            labels = obs["AD_status"].to_numpy(dtype=float)
+        elif "label" in obs:
+            labels = obs["label"].astype(str).map(label_map).to_numpy(dtype=float)
+        else:
+            return None
+    elif "label" in obs:                         # cells: roll up as the notebooks do
+        obs = obs.assign(_subject=names, _label=obs["label"].astype(str).to_numpy())
+        obs = obs[obs["_label"].isin(label_map)]
+        first = obs.groupby("_subject", sort=True)["_label"].first()
+        subjects = list(first.index)
+        labels = first.map(label_map).to_numpy(dtype=float)
+    else:
+        return None
+    if len(subjects) != len(y_true) or not np.array_equal(labels, np.asarray(y_true, dtype=float)):
+        return None
+    return subjects
+
+
+def _read_predictions(path: Path | None, subjects_file: Path | None = None) -> dict:
     if path is None:
         return {}
     try:
         df = pd.read_csv(path)
+        if subjects_file is not None and "subject" not in df.columns and "y_true" in df.columns:
+            subjects = _split_subjects(subjects_file, df["y_true"].to_numpy())
+            if subjects is not None:
+                df.insert(0, "subject", subjects)
         return prediction_metrics(df) if {"y_true", "y_prob"} <= set(df.columns) else {}
     except Exception as e:  # a broken file must not stop the whole report
         print(f"bbtx.report: could not read {path}: {e}", file=sys.stderr)
@@ -326,7 +371,13 @@ def collect(trainings: list[Training], cell_types: list[str] | None) -> list[Ent
             _cv(e)
             e.prediction_file = _find_predictions(training.dir / "results", training.model,
                                                   cell_type, started_as)
-            e.test = _read_predictions(e.prediction_file)
+            # older BINN predictions files have no subject column: take the subjects from
+            # the test split preprocessing saved
+            try:
+                split_file = training.processed_file(cell_type, "test")
+            except Exception:  # e.g. a training whose run is gone
+                split_file = None
+            e.test = _read_predictions(e.prediction_file, split_file)
             e.gens = _generalizations(training, cell_type)
             shap_dir = training.dir / "shap"
             if shap_dir.is_dir():
@@ -1137,8 +1188,11 @@ def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
             f'subject predicted {esc(neg)}. <i class="na"></i> the model did not predict this '
             'subject (on the test set: a different split). Subjects no model gets wrong are not '
             'listed.</p>'
-            + (f'<h3>{esc(dataset)} held-out test subjects</h3><div class="miss-grids">{test_grid}</div>'
-               if test_grid else "")
+            + f'<h3>{esc(dataset)} held-out test subjects</h3>'
+            + (f'<div class="miss-grids">{test_grid}</div>' if test_grid else
+               '<p class="callout">No test predictions file lists its subjects. Trainings '
+               'save them from now on; older ones need a rerun or the subject column added '
+               'to their predictions files.</p>')
             + ('<h3>Generalisation cohorts</h3><p class="muted small">Other subjects than the '
                f'{esc(dataset)} test set: one grid per cohort.</p>'
                f'<div class="miss-grids">{"".join(grids)}</div>' if grids else ""))
