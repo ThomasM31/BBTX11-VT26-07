@@ -224,6 +224,8 @@ def prediction_metrics(df: pd.DataFrame) -> dict:
         "log_loss": m.log_loss(y_true, np.clip(y_prob, 1e-7, 1 - 1e-7), labels=[0, 1]),
         "brier": m.brier_score_loss(y_true, y_prob),
     }
+    ids = df["subject"].astype(str).tolist() if "subject" in df.columns else [None] * len(y_true)
+    out["points"] = list(zip(ids, y_true.tolist(), y_prob.tolist()))  # (subject, y_true, y_prob)
     if "subject" in df.columns:
         out["subjects"] = {str(sub): int(y) for sub, y in zip(df["subject"], y_true)}
         wrong = df.loc[y_pred != y_true, ["subject", "y_true", "y_prob"]]
@@ -237,56 +239,11 @@ def prediction_metrics(df: pd.DataFrame) -> dict:
     return out
 
 
-def _split_subjects(path: Path, y_true: np.ndarray,
-                    label_map: dict | None = None) -> list[str] | None:
-    """The subjects behind the rows of a predictions file that has no subject column, from
-    the test split preprocessing saved. The BINN notebooks predict the split's patients in
-    the order rollup_to_patient_level gives them (subjects sorted, labels outside label_map
-    dropped) unless the file is already one row per patient. None unless the count and every
-    label match the predictions, so a wrong file can never mislabel a subject."""
-    label_map = {"NCI": 0, "AD": 1} if label_map is None else label_map
-    if not path.exists():
-        return None
-    try:
-        import anndata as ad
-
-        adata = ad.read_h5ad(path, backed="r")  # obs only: X stays on disk
-        obs = adata.obs.copy()
-        adata.file.close()
-    except Exception as e:
-        print(f"bbtx.report: could not read {path}: {e}", file=sys.stderr)
-        return None
-    names = obs.index.astype(str)
-    if names.is_unique:                          # already one row per patient, in order
-        subjects = list(names)
-        if "AD_status" in obs:
-            labels = obs["AD_status"].to_numpy(dtype=float)
-        elif "label" in obs:
-            labels = obs["label"].astype(str).map(label_map).to_numpy(dtype=float)
-        else:
-            return None
-    elif "label" in obs:                         # cells: roll up as the notebooks do
-        obs = obs.assign(_subject=names, _label=obs["label"].astype(str).to_numpy())
-        obs = obs[obs["_label"].isin(label_map)]
-        first = obs.groupby("_subject", sort=True)["_label"].first()
-        subjects = list(first.index)
-        labels = first.map(label_map).to_numpy(dtype=float)
-    else:
-        return None
-    if len(subjects) != len(y_true) or not np.array_equal(labels, np.asarray(y_true, dtype=float)):
-        return None
-    return subjects
-
-
-def _read_predictions(path: Path | None, subjects_file: Path | None = None) -> dict:
+def _read_predictions(path: Path | None) -> dict:
     if path is None:
         return {}
     try:
         df = pd.read_csv(path)
-        if subjects_file is not None and "subject" not in df.columns and "y_true" in df.columns:
-            subjects = _split_subjects(subjects_file, df["y_true"].to_numpy())
-            if subjects is not None:
-                df.insert(0, "subject", subjects)
         return prediction_metrics(df) if {"y_true", "y_prob"} <= set(df.columns) else {}
     except Exception as e:  # a broken file must not stop the whole report
         print(f"bbtx.report: could not read {path}: {e}", file=sys.stderr)
@@ -371,13 +328,7 @@ def collect(trainings: list[Training], cell_types: list[str] | None) -> list[Ent
             _cv(e)
             e.prediction_file = _find_predictions(training.dir / "results", training.model,
                                                   cell_type, started_as)
-            # older BINN predictions files have no subject column: take the subjects from
-            # the test split preprocessing saved
-            try:
-                split_file = training.processed_file(cell_type, "test")
-            except Exception:  # e.g. a training whose run is gone
-                split_file = None
-            e.test = _read_predictions(e.prediction_file, split_file)
+            e.test = _read_predictions(e.prediction_file)
             e.gens = _generalizations(training, cell_type)
             shap_dir = training.dir / "shap"
             if shap_dir.is_dir():
@@ -455,8 +406,8 @@ def _auc_axis(svg: Svg, x0: float, w: float, y_top: float, y_bottom: float,
 
 
 def _gen_tone(dataset: str, gen_datasets: list[str]) -> str:
-    """CSS class of an external cohort, the same in every chart and card: first green
-    (g0), second orange (g1)."""
+    """CSS class of an external cohort, the same in every chart and card: first slate
+    (g0), second taupe (g1); neutral, so they never look like a training's colour."""
     return f"g{gen_datasets.index(dataset) % 2}" if dataset in gen_datasets else ""
 
 
@@ -528,7 +479,31 @@ def score_legend(gen_datasets: list[str]) -> str:
     return '<div class="legend">' + "".join(f"<span>{i}</span>" for i in items) + "</div>"
 
 
-def roc_chart(entries: list[Entry], names: dict, cell_type: str) -> str:
+ROC_DASH = ("", "7 4", "1.5 4")  # held-out test, then the cohorts in gen_datasets order
+
+
+def _latest_gen(e: Entry, dataset: str, key: str) -> Generalization | None:
+    """The entry's last evaluation on the cohort that has ``key`` in its metrics."""
+    found = [g for g in e.gens if g.dataset == dataset and key in g.metrics]
+    return found[-1] if found else None
+
+
+def _dash(dash: str) -> str:
+    return f' stroke-dasharray="{dash}"' if dash else ""
+
+
+def roc_legend(gen_datasets: list[str]) -> str:
+    items = [("held-out test", ROC_DASH[0])] + [
+        (f"external cohort {ds}", ROC_DASH[1 + i % 2]) for i, ds in enumerate(gen_datasets)]
+    return '<div class="legend">' + "".join(
+        f'<span><svg width="30" height="10"><line class="roc-key" x1="1" x2="29" y1="5" y2="5"'
+        f'{_dash(dash)}/></svg> {esc(label)}</span>' for label, dash in items) + '</div>'
+
+
+def roc_chart(entries: list[Entry], names: dict, cell_type: str,
+              gen_datasets: list[str] = ()) -> str:
+    """Per training: the held-out test curve (solid) and one per external cohort (dashed,
+    dotted), all in the training's colour."""
     size, pad = 300, 44
     svg = Svg(size + pad + 16, size + pad + 12, f"ROC curves, {cell_type}")
     x = lambda v: pad + v * size  # noqa: E731
@@ -544,14 +519,24 @@ def roc_chart(entries: list[Entry], names: dict, cell_type: str) -> str:
     svg.add(f'<text class="axis-title" transform="translate(12 {y(0.5)}) rotate(-90)" '
             f'text-anchor="middle">true positive rate</text>')
     for e in entries:
-        if "roc" not in e.test:
+        curves = []
+        if "roc" in e.test:
+            curves.append(("held-out test", e.test, ROC_DASH[0]))
+        for i, ds in enumerate(gen_datasets):
+            g = _latest_gen(e, ds, "roc")
+            if g is not None:
+                curves.append((ds, g.metrics, ROC_DASH[1 + i % 2]))
+        if not curves:
             continue
-        fpr, tpr = e.test["roc"]
-        d = "M" + " L".join(f"{x(a):.1f},{y(b):.1f}" for a, b in zip(fpr, tpr))
-        tip = f"{names[e.training.training_id]} · AUC {fmt(e.test['roc_auc'])} (n={e.test['n']})"
+        paths = []
+        for label, m, dash in curves:
+            fpr, tpr = m["roc"]
+            d = "M" + " L".join(f"{x(a):.1f},{y(b):.1f}" for a, b in zip(fpr, tpr))
+            tip = f"{names[e.training.training_id]} · {label}: AUC {fmt(m['roc_auc'])} (n={m['n']})"
+            paths.append(f'<path class="roc"{_dash(dash)} d="{d}"/>'
+                         f'<path class="hit" d="{d}" data-tip="{esc(tip)}"/>')
         svg.add(f'<g class="series" data-key="{esc(e.training.training_id)}" {_c(e.color)}>'
-                f'<path class="roc" d="{d}"/>'
-                f'<path class="hit" d="{d}" data-tip="{esc(tip)}"/></g>')
+                + "".join(paths) + '</g>')
     return str(svg)
 
 
@@ -1153,9 +1138,8 @@ def _miss_grid(title: str, models: list[tuple], names: dict, pos: str, neg: str,
 
 
 def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
-                          neg: str = "control", dataset: str = "training") -> str:
-    """The training dataset's held-out test subjects, then, apart (other subjects), one grid
-    per generalisation cohort."""
+                          neg: str = "control") -> str:
+    """One grid per generalisation cohort."""
     order = {}
     for e in entries:
         order.setdefault(e.training.training_id, len(order))
@@ -1169,33 +1153,86 @@ def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
                 out.append((e, *aw))
         return out
 
-    test = models(lambda e: [e.test] if e.test else [])
-    test_grid = (_miss_grid("", test, names, pos, neg,
-                            "not in this training's test split") if test else "")
     grids = []
     for d in sorted({g.dataset for e in entries for g in e.gens}):
         cohort = models(lambda e: [g.metrics for g in e.gens if g.dataset == d])
         if cohort:
             grids.append(_miss_grid(esc(d), cohort, names, pos, neg, "not predicted on this cohort"))
-    if not grids and not test_grid:
-        return ('<p class="callout">No subject-level predictions found: the predictions files '
-                'need a subject column.</p>')
-    return ('<p class="muted">One grid per data set: a dot where a model gets the subject wrong '
+    if not grids:
+        return ('<p class="callout">No subject-level generalisation predictions found: the '
+                'predictions files need a subject column.</p>')
+    return ('<p class="muted">One grid per cohort: a dot where a model gets the subject wrong '
             '(where a model was evaluated on a cohort more than once: wrong in every run). '
             'Subjects most models miss come first; those are worth a look (metadata, cell counts, '
             f'cell-type composition). <i class="d fp"></i> FP: false positive, a {esc(neg)} '
             f'subject predicted {esc(pos)}. <i class="d fn"></i> FN: false negative, an {esc(pos)} '
             f'subject predicted {esc(neg)}. <i class="na"></i> the model did not predict this '
-            'subject (on the test set: a different split). Subjects no model gets wrong are not '
-            'listed.</p>'
-            + f'<h3>{esc(dataset)} held-out test subjects</h3>'
-            + (f'<div class="miss-grids">{test_grid}</div>' if test_grid else
-               '<p class="callout">No test predictions file lists its subjects. Trainings '
-               'save them from now on; older ones need a rerun or the subject column added '
-               'to their predictions files.</p>')
-            + ('<h3>Generalisation cohorts</h3><p class="muted small">Other subjects than the '
-               f'{esc(dataset)} test set: one grid per cohort.</p>'
-               f'<div class="miss-grids">{"".join(grids)}</div>' if grids else ""))
+            'subject. Subjects no model gets wrong are not listed.</p>'
+            f'<div class="miss-grids">{"".join(grids)}</div>')
+
+
+def prob_chart(dataset: str, models: list[tuple[Entry, Generalization]], names: dict,
+               pos: str, neg: str) -> str:
+    """A row per model, a dot per subject at its predicted probability of the positive class,
+    coloured by its true class; the 0.5 cut-off as a line. Dots on the wrong side of it are
+    the misclassified subjects."""
+    row, gap, left, w_plot, right, top = 20, 10, 170, 360, 14, 10
+    suffix = _common_affix([e.cell_type for e, _ in models], suffix=True)
+    ys, yy, prev = [], top, None
+    for e, _ in models:
+        if prev is not None and e.training is not prev:
+            yy += gap                                # a little space between trainings
+        ys.append(yy + row / 2)
+        yy += row
+        prev = e.training
+    height = yy + 40
+    svg = Svg(left + w_plot + right, int(height), f"Predicted probabilities on {dataset}")
+    x = lambda v: left + v * w_plot  # noqa: E731
+    for t in (0, 0.25, 0.5, 0.75, 1):
+        svg.add(f'<line class="{"thr" if t == 0.5 else "grid"}" x1="{x(t):.1f}" x2="{x(t):.1f}" '
+                f'y1="{top - 4}" y2="{yy + 2}"/>')
+        svg.add(f'<text class="tick" x="{x(t):.1f}" y="{yy + 16}" text-anchor="middle">{t:g}</text>')
+    svg.add(f'<text class="axis-title" x="{x(0.5):.1f}" y="{yy + 33}" text-anchor="middle">'
+            f'predicted probability of {esc(pos)}</text>')
+    for (e, g), cy in zip(models, ys):
+        ct = e.cell_type[:len(e.cell_type) - len(suffix)] if suffix else e.cell_type
+        label = f"{names[e.training.training_id]} · {ct}"
+        short = label if len(label) <= 28 else label[:27] + "…"
+        dots = []
+        for sub, y, prob in g.metrics["points"]:
+            truth = pos if y == 1 else neg
+            wrong = (prob >= 0.5) != (y == 1)
+            tip = (f"{sub + ': ' if sub else ''}{truth}, p({pos}) = {prob:.2f}"
+                   + (" (misclassified)" if wrong else ""))
+            dots.append(f'<circle class="pdot {"pos" if y == 1 else "neg"}" cx="{x(prob):.1f}" '
+                        f'cy="{cy + (-3.5 if y == 1 else 3.5):.1f}" r="3.5" data-tip="{esc(tip)}"/>')
+        # no training colour here: the dots' colours are the true classes
+        svg.add(f'<g><text class="tick" x="0" y="{cy + 4:.1f}" data-tip="{esc(label)}">{esc(short)}</text>'
+                + "".join(dots) + '</g>')
+    return str(svg)
+
+
+def probability_section(entries: list[Entry], names: dict, pos: str, neg: str) -> str:
+    order = {}
+    for e in entries:
+        order.setdefault(e.training.training_id, len(order))
+    ordered = sorted(entries, key=lambda e: (order[e.training.training_id], _natural(e.cell_type)))
+    charts = []
+    for d in sorted({g.dataset for e in entries for g in e.gens}):
+        models = [(e, g) for e in ordered if (g := _latest_gen(e, d, "points")) is not None]
+        if models:
+            charts.append(f'<div class="panel"><h4>{esc(d)}</h4>'
+                          f'{prob_chart(d, models, names, pos, neg)}</div>')
+    if not charts:
+        return ""
+    return ('<h3>Predicted probabilities</h3>'
+            f'<p class="muted small">A dot per subject at the probability the model gives {esc(pos)} '
+            f'(<i class="d fp"></i> true {esc(pos)}, <i class="d fn"></i> true {esc(neg)}); the '
+            'line marks the 0.5 cut-off, so dots on the wrong side of it are misclassified. Many '
+            'subjects of one class on the wrong side while the classes are still in the right '
+            'order (good AUC) means the cut-off, not the ranking, fails on this cohort. The latest '
+            'evaluation per model and cohort.</p>'
+            f'<div class="charts probs">{"".join(charts)}</div>')
 
 
 def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
@@ -1238,7 +1275,8 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
             '<th>n</th><th>Evaluation</th></tr></thead><tbody>' + "".join(rows)
             + "</tbody></table></div>"
             '<p class="muted small">With few subjects the intervals are wide: overlapping '
-            'intervals mean the models cannot be ranked on this cohort.</p>')
+            'intervals mean the models cannot be ranked on this cohort.</p>'
+            + probability_section(entries, names, pos, neg))
 
 
 def _shap_legend(pos: str, neg: str) -> str:
@@ -1613,7 +1651,7 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
 
 
 CSS = """
-:root{--gen0:#2e9e4f;--gen1:#e8820c;color-scheme:light;--background:#faf8f5;--card:#ffffff;--secondary:#f0ebe3;--border:#ddd5cb;
+:root{--gen0:#3b4250;--gen1:#9b7b62;color-scheme:light;--background:#faf8f5;--card:#ffffff;--secondary:#f0ebe3;--border:#ddd5cb;
 --foreground:#2c2824;--muted-foreground:#716761;--primary:#197775;
 --badge-pending-bg:#fef0dc;--badge-pending-fg:#8c3e00;--badge-rejected-bg:#fee2e2;--badge-rejected-fg:#991b1b;--badge-draft-bg:#ede8e1;--badge-draft-fg:#6b6056;
 --s0:#9c9c9c;--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;
@@ -1623,13 +1661,13 @@ CSS = """
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){color-scheme:dark;--background:#1a1816;
 --card:#231f1c;--secondary:#2e2926;--border:#3d3830;--foreground:#f0ebe3;--muted-foreground:#958c84;--primary:#2db8b4;
 --badge-pending-bg:#2e1a00;--badge-pending-fg:#f5a84b;--badge-rejected-bg:#300a0a;--badge-rejected-fg:#f87171;--badge-draft-bg:#2a2521;--badge-draft-fg:#a09080;
---s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
+--s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;--gen0:#d6dbe4;--gen1:#b89a80;
 --pos:#eb6263;--neg:#338ced;--neu:#5c5c5c;
 --q0:#0e3d7e;--q1:#1757ac;--q2:#2370cd;--q3:#519ced;--q4:#84b9f3;--q5:#b6d5f8;--q6:#cce3fd;--badge-offer-fg:#34d399;--destructive:#f87171;--qt-strong:#ffffff;--qt-dark:#191919}}
 :root[data-theme="dark"]{color-scheme:dark;--background:#1a1816;--card:#231f1c;--secondary:#2e2926;--border:#3d3830;
 --foreground:#f0ebe3;--muted-foreground:#958c84;--primary:#2db8b4;
 --badge-pending-bg:#2e1a00;--badge-pending-fg:#f5a84b;--badge-rejected-bg:#300a0a;--badge-rejected-fg:#f87171;--badge-draft-bg:#2a2521;--badge-draft-fg:#a09080;
---s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
+--s0:#6b6b6b;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;--gen0:#d6dbe4;--gen1:#b89a80;
 --pos:#eb6263;--neg:#338ced;--neu:#5c5c5c;
 --q0:#0e3d7e;--q1:#1757ac;--q2:#2370cd;--q3:#519ced;--q4:#84b9f3;--q5:#b6d5f8;--q6:#cce3fd;--badge-offer-fg:#34d399;--destructive:#f87171;--qt-strong:#ffffff;--qt-dark:#191919}
 *{box-sizing:border-box}
@@ -1661,11 +1699,13 @@ details.shap>:last-child{margin-bottom:14px}
 .table-wrap{overflow-x:auto;background:var(--card);border-radius:12px}
 .miss-grids{display:flex;flex-wrap:wrap;gap:16px 24px;align-items:flex-start}.miss-grid{max-width:100%}
 .miss-grid h4{margin-top:4px}.miss-grid .table-wrap{width:fit-content;max-width:100%}
-.miss{width:auto}.miss th{position:static;vertical-align:bottom;padding:6px}.miss td{padding:4px 6px}.miss .gs{border-left:1px solid var(--border)}
+.miss{width:auto}.miss th{position:static;vertical-align:bottom;padding:6px}.miss td{padding:4px 6px}table.miss td{vertical-align:middle}.miss .gs{border-left:1px solid var(--border)}
 .miss th.vt,.miss td.dot{width:24px;min-width:24px;max-width:24px;padding:5px 0;text-align:center}
 .miss th.vt span{display:inline-block;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;font-weight:500}
 .miss td.dot .d,.miss td.dot .na{display:block;margin:0 auto}
-.na{display:inline-block;width:8px;height:2px;background:var(--border);vertical-align:3px}
+.na{display:inline-block;position:relative;width:10px;height:10px;vertical-align:-1px}
+.na:before,.na:after{content:"";position:absolute;left:50%;top:50%;width:11px;height:1.5px;border-radius:1px;
+background:var(--muted-foreground);opacity:.7;transform:translate(-50%,-50%) rotate(45deg)}.na:after{transform:translate(-50%,-50%) rotate(-45deg)}
 .d{display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:-1px}.d.fp{background:var(--pos)}.d.fn{background:var(--neg)}
 .cnt{display:inline-block;width:24px;height:6px;border-radius:3px;background:var(--secondary);margin-right:6px;vertical-align:1px;overflow:hidden}
 .cnt i{display:block;height:100%;background:var(--muted-foreground)}
@@ -1685,6 +1725,10 @@ td.best{font-weight:700}td.best:before{content:"● ";color:var(--badge-offer-fg
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;margin:8px 0;align-items:center}
 .legend span{display:inline-flex;align-items:center;gap:4px}.legend svg{overflow:visible}
 .charts{display:grid;gap:14px 28px;align-items:start}.charts>div{min-width:0}.charts.perf{grid-template-columns:repeat(auto-fill,minmax(min(600px,100%),1fr))}.charts.rocs{grid-template-columns:repeat(auto-fill,minmax(min(330px,100%),1fr))}
+.charts.probs{grid-template-columns:repeat(auto-fill,minmax(min(560px,100%),1fr))}
+.thr{stroke:var(--foreground);stroke-width:1.2;stroke-dasharray:3 3;opacity:.7}
+.pdot{stroke:var(--card);stroke-width:.8;opacity:.85}.pdot.pos{fill:var(--pos)}.pdot.neg{fill:var(--neg)}
+
 .charts .legend{font-size:12px}
 svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .grid{stroke:var(--border);stroke-width:1}.chance{stroke:var(--muted-foreground);stroke-width:1;stroke-dasharray:4 4}
@@ -1695,7 +1739,8 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .cvmean{fill:var(--card);stroke:var(--c);stroke-width:2.5}
 .test{fill:var(--c);stroke:var(--card);stroke-width:2}
 .gen{fill:var(--card);stroke:var(--c);stroke-width:2.5}.gen.g0{stroke:var(--gen0)}.gen.g1{stroke:var(--gen1)}
-.roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round}
+.roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.roc-key{stroke:var(--muted-foreground);stroke-width:2;stroke-linecap:round}
 .hit{fill:none;stroke:transparent;stroke-width:12}
 .hl-panel.focus .series:not(.on) .roc{stroke:var(--neu);opacity:.45}.series.on .roc{stroke-width:3}
 .series.off{display:none}
@@ -1823,10 +1868,12 @@ def render(project: Project, entries: list[Entry], *, title: str, summary: Path 
         perf.append(f'<div class="panel"><h3>{esc(ct)}</h3>{score_chart(es, names, gen_datasets)}</div>')
     rocs = []
     for ct in cell_types:
-        es = [e for e in entries if e.cell_type == ct and "roc" in e.test]
+        es = [e for e in entries if e.cell_type == ct
+              and ("roc" in e.test or any("roc" in g.metrics for g in e.gens))]
         if es:
-            rocs.append(f'<div class="panel hl-panel"><h3>{esc(ct)}</h3>{roc_chart(es, names, ct)}'
-                        f'{series_legend(es, names, lambda e: "AUC " + fmt(e.test["roc_auc"]), True)}</div>')
+            rocs.append(f'<div class="panel hl-panel"><h3>{esc(ct)}</h3>'
+                        f'{roc_chart(es, names, ct, gen_datasets)}'
+                        f'{series_legend(es, names, lambda e: "test AUC " + fmt(e.test["roc_auc"]) if "roc_auc" in e.test else "", True)}</div>')
 
     cards = "".join(training_card(t, [e for e in entries if e.training is t], names[t.training_id],
                                   pos, neg, figures, pnames, gen_datasets) for t in trainings)
@@ -1861,14 +1908,17 @@ unstable: with few subjects one or two patients move the AUC a lot.</p>
 {score_legend(gen_datasets)}{series_legend(entries, names)}
 <div class="charts perf">{''.join(perf)}</div>
 
-<h2 id="roc">ROC curves on the held-out test set</h2>
+<h2 id="roc">ROC curves</h2>
+<p class="muted">Solid: the held-out test set. Dashed and dotted: the external cohorts (the latest
+evaluation of each). Hover a curve for its AUC; the legend under a chart highlights or hides a training.</p>
+{roc_legend(gen_datasets)}
 <div class="charts rocs">{''.join(rocs) or '<p class="callout">No predictions files found.</p>'}</div>
 
 <h2 id="generalization">Generalisation to other cohorts</h2>
 {generalization_section(entries, names, pos, neg)}
 
 <h2 id="misclassified">Misclassified subjects</h2>
-{misclassified_section(entries, names, pos, neg, project.dataset)}
+{misclassified_section(entries, names, pos, neg)}
 
 <h2 id="trainings">Trainings</h2>
 <div class="cards">{cards}</div>
