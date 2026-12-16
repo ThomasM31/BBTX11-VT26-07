@@ -225,6 +225,7 @@ def prediction_metrics(df: pd.DataFrame) -> dict:
         "brier": m.brier_score_loss(y_true, y_prob),
     }
     if "subject" in df.columns:
+        out["subjects"] = {str(sub): int(y) for sub, y in zip(df["subject"], y_true)}
         wrong = df.loc[y_pred != y_true, ["subject", "y_true", "y_prob"]]
         out["wrong"] = sorted(((str(r.subject), int(r.y_true), float(r.y_prob))
                                for r in wrong.itertuples()), key=lambda w: abs(w[1] - w[2]),
@@ -1001,15 +1002,18 @@ def _p(value) -> str:
     return "–" if math.isnan(v) else f"{v:.3f}" if v >= 0.001 else "<0.001"
 
 
-def _always_wrong(e: Entry, dataset: str) -> tuple[int, list[tuple[str, int]]] | None:
-    """Subjects misclassified by every evaluation of this entry on this dataset that lists
-    subjects, and how many evaluations that is; None if none lists them."""
-    runs = [{w[0]: w[1] for w in g.metrics["wrong"]}
-            for g in e.gens if g.dataset == dataset and "wrong" in g.metrics]
+def _always_wrong(runs: list[dict]) -> tuple[int, dict[str, int], set[str] | None] | None:
+    """Over the runs (metric dicts) that list subjects: how many there are, the subjects every
+    run gets wrong ({subject: y_true}) and the subjects every run predicted (None if a run does
+    not say); None if no run lists subjects."""
+    runs = [m for m in runs if "wrong" in m]
     if not runs:
         return None
-    common = set.intersection(*(set(r) for r in runs))
-    return len(runs), sorted((sub, runs[0][sub]) for sub in common)
+    common = set.intersection(*({w[0] for w in m["wrong"]} for m in runs))
+    y = {w[0]: w[1] for w in runs[0]["wrong"]}
+    seen = (set.intersection(*(set(m["subjects"]) for m in runs))
+            if all("subjects" in m for m in runs) else None)
+    return len(runs), {sub: y[sub] for sub in common}, seen
 
 
 def _natural(text: str) -> list:
@@ -1030,88 +1034,109 @@ def _common_affix(names: list[str], suffix: bool = False) -> str:
     return common[::-1] if suffix else common
 
 
-def _always_wrong_table(entries: list[Entry], names: dict, pos: str, neg: str) -> str:
-    """Per generalisation dataset a subjects x models grid: a dot where that model always gets
-    the subject wrong. Subjects most models miss come first."""
-    datasets = sorted({g.dataset for e in entries for g in e.gens})
+def _miss_grid(title: str, models: list[tuple], names: dict, pos: str, neg: str,
+               missing: str) -> str:
+    """A subjects x models grid: a dot where the model always gets the subject wrong.
+    models: (entry, runs, {subject: y_true} wrong, subjects predicted or None)."""
+    missed: dict[str, int] = {}
+    for _, _, wrong, _ in models:
+        missed.update(wrong)
+
+    def tested(sub, seen):
+        return seen is None or sub in seen
+
+    count = {sub: sum(sub in w for _, _, w, _ in models) for sub in missed}
+    of = {sub: sum(tested(sub, seen) for _, _, _, seen in models) for sub in missed}
+    subjects = sorted(missed, key=lambda sub: (-count[sub] / max(of[sub], 1), -count[sub], _natural(sub)))
+    prefix = _common_affix(subjects)
+    suffix = _common_affix([e.cell_type for e, _, _, _ in models], suffix=True)
+    groups = []                                    # one header group per training
+    for e, *_ in models:
+        if groups and groups[-1][0] is e.training:
+            groups[-1][1] += 1
+        else:
+            groups.append([e.training, 1, e.color])
+    firsts, k = set(), 0
+    for _, span, _ in groups:
+        firsts.add(k)
+        k += span
+    gs = lambda i: " gs" if i in firsts else ""  # noqa: E731
+    head1 = ('<tr><th rowspan="2">Subject</th><th rowspan="2" class="num" data-tip="how many of '
+             'the models that predicted this subject get it wrong">Missed</th>'
+             + "".join(f'<th colspan="{span}" class="gs"><i class="swatch" {_c(color)}></i>'
+                       f'{esc(names[t.training_id])}</th>' for t, span, color in groups) + '</tr>')
+    head2 = '<tr>' + "".join(
+        f'<th class="vt{gs(i)}" data-col="{i}" data-tip="{esc(e.cell_type)}'
+        f'{f" ({runs} runs: subjects every run gets wrong)" if runs > 1 else ""}">'
+        f'<span>{esc(e.cell_type[:len(e.cell_type) - len(suffix)] if suffix else e.cell_type)}</span></th>'
+        for i, (e, runs, _, _) in enumerate(models)) + '</tr>'
+    body = []
+    for sub in subjects:
+        y = missed[sub]
+        kind, tip = (("fn", f"false negative: {pos}, predicted {neg}") if y == 1 else
+                     ("fp", f"false positive: {neg}, predicted {pos}"))
+        cells = []
+        for i, (e, _, w, seen) in enumerate(models):
+            who = f"{esc(names[e.training.training_id])} · {esc(e.cell_type)}"
+            mark = (f'<i class="d {kind}" data-tip="{who}: {esc(tip)}"></i>' if sub in w else
+                    "" if tested(sub, seen) else f'<i class="na" data-tip="{who}: {esc(missing)}"></i>')
+            cells.append(f'<td class="dot{gs(i)}" data-col="{i}">{mark}</td>')
+        body.append(f'<tr><td><b>{esc(sub[len(prefix):])}</b> '
+                    f'<span class="muted" data-tip="{esc(tip)}">{kind.upper()}</span></td>'
+                    f'<td class="num"><span class="cnt"><i style="width:'
+                    f'{100 * count[sub] / max(of[sub], 1):.0f}%"></i></span>{count[sub]}/{of[sub]}</td>'
+                    + "".join(cells) + '</tr>')
+    if not body:
+        body.append(f'<tr><td colspan="{len(models) + 2}" class="muted">no subject is '
+                    'misclassified by any model</td></tr>')
+    note = []
+    if prefix:
+        note.append(f'subject IDs without “{esc(prefix)}”')
+    if suffix:
+        note.append(f'cell types without “{esc(suffix)}”')
+    note = "; ".join(note)
+    return (f'<div class="miss-grid"><h4>{title}</h4>'
+            + (f'<p class="muted small">{note[:1].upper() + note[1:]}.</p>' if note else "")
+            + '<div class="table-wrap"><table class="metrics miss"><thead>' + head1 + head2
+            + '</thead><tbody>' + "".join(body) + '</tbody></table></div></div>')
+
+
+def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
+                          neg: str = "control") -> str:
+    """One grid for the held-out test set, then one per generalisation cohort."""
     order = {}
     for e in entries:
         order.setdefault(e.training.training_id, len(order))
-    blocks = []
-    for d in datasets:
-        models = []                                  # (entry, {subject: y_true})
-        for e in sorted(entries, key=lambda e: (order[e.training.training_id], _natural(e.cell_type))):
-            aw = _always_wrong(e, d)
+    ordered = sorted(entries, key=lambda e: (order[e.training.training_id], _natural(e.cell_type)))
+
+    def models(runs_of):
+        out = []
+        for e in ordered:
+            aw = _always_wrong(runs_of(e))
             if aw is not None:
-                models.append((e, aw[0], dict(aw[1])))
-        if not models:
-            continue
-        missed: dict[str, int] = {}
-        for _, _, wrong in models:
-            for sub, y in wrong.items():
-                missed[sub] = y
-        subjects = sorted(missed, key=lambda sub: (-sum(sub in w for _, _, w in models), _natural(sub)))
-        prefix = _common_affix(subjects)
-        suffix = _common_affix([e.cell_type for e, _, _ in models], suffix=True)
-        n = len(models)
-        # header: one group per training, then the cell types, written vertically
-        groups = []
-        for e, _, _ in models:
-            if groups and groups[-1][0] is e.training:
-                groups[-1][1] += 1
-            else:
-                groups.append([e.training, 1, e.color])
-        firsts = set()
-        k = 0
-        for _, span, _ in groups:
-            firsts.add(k)
-            k += span
-        head1 = ('<tr><th rowspan="2">Subject</th><th rowspan="2" class="num" data-tip="how many of '
-                 f'the {n} models get this subject wrong">Missed by</th>'
-                 + "".join(f'<th colspan="{span}" class="gs"><i class="swatch" {_c(color)}></i>'
-                           f'{esc(names[t.training_id])}</th>' for t, span, color in groups) + '</tr>')
-        head2 = '<tr>' + "".join(
-            f'<th class="vt{" gs" if i in firsts else ""}" data-tip="{esc(e.cell_type)}'
-            f'{f" ({runs} runs: subjects every run gets wrong)" if runs > 1 else ""}">'
-            f'<span>{esc(e.cell_type[:len(e.cell_type) - len(suffix)] if suffix else e.cell_type)}</span></th>'
-            for i, (e, runs, _) in enumerate(models)) + '</tr>'
-        body = []
-        for sub in subjects:
-            y = missed[sub]
-            kind, tip = (("fn", f"false negative: {pos}, predicted {neg}") if y == 1 else
-                         ("fp", f"false positive: {neg}, predicted {pos}"))
-            count = sum(sub in w for _, _, w in models)
-            dots = "".join(
-                f'<td class="dot{" gs" if i in firsts else ""}">'
-                + (f'<i class="d {kind}" data-tip="{esc(names[e.training.training_id])} · '
-                   f'{esc(e.cell_type)}: {esc(tip)}"></i>' if sub in w else "") + '</td>'
-                for i, (e, _, w) in enumerate(models))
-            body.append(f'<tr><td><b>{esc(sub[len(prefix):])}</b> '
-                        f'<span class="muted" data-tip="{esc(tip)}">{kind.upper()}</span></td>'
-                        f'<td class="num" data-sort="{count}"><span class="cnt">'
-                        f'<i style="width:{100 * count / n:.0f}%"></i></span>{count}/{n}</td>'
-                        + dots + '</tr>')
-        if not body:
-            body.append(f'<tr><td colspan="{n + 2}" class="muted">no subject is misclassified '
-                        'by any model</td></tr>')
-        note = []
-        if prefix:
-            note.append(f'subject IDs without the shared prefix “{esc(prefix)}”')
-        if suffix:
-            note.append(f'cell types without the shared suffix “{esc(suffix)}”')
-        blocks.append(f'<h4>{esc(d)}</h4>'
-                      + (f'<p class="muted small">{"; ".join(note)[:1].upper() + "; ".join(note)[1:]}.</p>' if note else "")
-                      + '<div class="table-wrap"><table class="metrics miss"><thead>' + head1 + head2
-                      + '</thead><tbody>' + "".join(body) + '</tbody></table></div>')
-    if not blocks:
-        return ""
-    return ('<h3>Misclassified subjects</h3>'
-            '<p class="muted small">One grid per cohort: a dot where a model gets the subject wrong '
-            '(where a model was evaluated on a cohort more than once: wrong in every run). Subjects '
-            'most models miss come first; those are worth a look (metadata, cell counts, cell-type '
-            f'composition). <i class="d fp"></i> FP: false positive, a {esc(neg)} subject predicted '
-            f'{esc(pos)}. <i class="d fn"></i> FN: false negative, an {esc(pos)} subject predicted '
-            f'{esc(neg)}. Subjects no model gets wrong are not listed.</p>' + "".join(blocks))
+                out.append((e, *aw))
+        return out
+
+    grids = []
+    test = models(lambda e: [e.test] if e.test else [])
+    if test:
+        grids.append(_miss_grid("Held-out test set", test, names, pos, neg,
+                                "not in this training's test split"))
+    for d in sorted({g.dataset for e in entries for g in e.gens}):
+        cohort = models(lambda e: [g.metrics for g in e.gens if g.dataset == d])
+        if cohort:
+            grids.append(_miss_grid(esc(d), cohort, names, pos, neg, "not predicted on this cohort"))
+    if not grids:
+        return ('<p class="callout">No subject-level predictions found: the predictions files '
+                'need a subject column.</p>')
+    return ('<p class="muted">One grid per data set: a dot where a model gets the subject wrong '
+            '(where a model was evaluated on a cohort more than once: wrong in every run). '
+            'Subjects most models miss come first; those are worth a look (metadata, cell counts, '
+            f'cell-type composition). <i class="d fp"></i> FP: false positive, a {esc(neg)} '
+            f'subject predicted {esc(pos)}. <i class="d fn"></i> FN: false negative, an {esc(pos)} '
+            f'subject predicted {esc(neg)}. <i class="na"></i> the model did not predict this '
+            'subject (on the test set: a different split). Subjects no model gets wrong are not '
+            'listed.</p><div class="miss-grids">' + "".join(grids) + '</div>')
 
 
 def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
@@ -1154,8 +1179,7 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
             '<th>n</th><th>Evaluation</th></tr></thead><tbody>' + "".join(rows)
             + "</tbody></table></div>"
             '<p class="muted small">With few subjects the intervals are wide: overlapping '
-            'intervals mean the models cannot be ranked on this cohort.</p>'
-            + _always_wrong_table(entries, names, pos, neg))
+            'intervals mean the models cannot be ranked on this cohort.</p>')
 
 
 def _shap_legend(pos: str, neg: str) -> str:
@@ -1576,12 +1600,15 @@ details.shap>:last-child{margin-bottom:14px}
 .tile{background:var(--card);border-radius:12px;padding:14px 16px}
 .tile .big{font-size:28px;font-weight:650;font-variant-numeric:tabular-nums}.tile .muted{font-size:12.5px}
 .table-wrap{overflow-x:auto;background:var(--card);border-radius:12px}
-.miss{width:auto}.miss th{position:static;vertical-align:bottom}.miss .gs{border-left:1px solid var(--border)}
+.miss-grids{display:flex;flex-wrap:wrap;gap:16px 24px;align-items:flex-start}.miss-grid{max-width:100%}
+.miss-grid h4{margin-top:4px}.miss-grid .table-wrap{width:fit-content;max-width:100%}
+.miss{width:auto}.miss th{position:static;vertical-align:bottom;padding:6px}.miss td{padding:4px 6px}.miss .gs{border-left:1px solid var(--border)}
 .miss th.vt,.miss td.dot{width:24px;min-width:24px;max-width:24px;padding:5px 0;text-align:center}
 .miss th.vt span{display:inline-block;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;font-weight:500}
-.miss td.dot .d{display:block;margin:0 auto}.miss td{padding:5px 8px}
+.miss td.dot .d,.miss td.dot .na{display:block;margin:0 auto}
+.na{display:inline-block;width:8px;height:2px;background:var(--border);vertical-align:3px}
 .d{display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:-1px}.d.fp{background:var(--pos)}.d.fn{background:var(--neg)}
-.cnt{display:inline-block;width:40px;height:6px;border-radius:3px;background:var(--secondary);margin-right:6px;vertical-align:1px;overflow:hidden}
+.cnt{display:inline-block;width:24px;height:6px;border-radius:3px;background:var(--secondary);margin-right:6px;vertical-align:1px;overflow:hidden}
 .cnt i{display:block;height:100%;background:var(--muted-foreground)}
 table.metrics{border-collapse:collapse;width:100%;font-size:13px}
 .metrics th{position:sticky;top:0;background:var(--card);text-align:left;font-weight:600;color:var(--muted-foreground);
@@ -1590,7 +1617,7 @@ padding:10px 8px;border-bottom:1px solid var(--border);white-space:nowrap;cursor
 .metrics th.num{text-align:right}.metrics th.num.asc:after,.metrics th.num.desc:after{content:none}.metrics th.num.asc:before{content:"▲ "}.metrics th.num.desc:before{content:"▼ "}
 .metrics td:first-child{white-space:nowrap}
 .metrics td{padding:8px 8px;border-bottom:1px solid var(--border);vertical-align:top}
-.metrics tr:last-child td{border-bottom:0}.metrics tbody tr:hover{background:var(--secondary)}
+.metrics tr:last-child td{border-bottom:0}.metrics tbody tr:hover{background:var(--secondary)}.miss .col-hl{background:var(--secondary)}
 td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 td.best{font-weight:700}td.best:before{content:"● ";color:var(--badge-offer-fg);font-size:9px;vertical-align:2px}
 .warn{color:var(--badge-pending-fg);cursor:help}.pos-text{color:var(--badge-offer-fg)}.neg-text{color:var(--destructive)}
@@ -1668,6 +1695,11 @@ footer{margin-top:56px;font-size:12px;color:var(--muted-foreground)}
 """
 
 JS = """
+// misclassified grids: highlight the hovered model's column, as rows are on hover
+document.addEventListener('mouseover',e=>{const c=e.target.closest('.miss [data-col]');
+const t=c&&c.closest('table');document.querySelectorAll('.miss .col-hl').forEach(x=>{
+if(!t||x.closest('table')!==t||x.dataset.col!==c.dataset.col)x.classList.remove('col-hl')});
+if(c)t.querySelectorAll(`[data-col="${c.dataset.col}"]`).forEach(x=>x.classList.add('col-hl'))});
 // cell type boxes: as many per row as fit, spread so every row holds the same number where possible
 const balance=box=>{const n=box.children.length,w=box.clientWidth;if(!n||!w)return;
 const fit=Math.max(1,Math.floor((w+12)/(320+12))),rows=Math.ceil(n/fit),cols=Math.ceil(n/rows);
@@ -1742,7 +1774,8 @@ def render(project: Project, entries: list[Entry], *, title: str, summary: Path 
     now = provenance.now()
     git = (provenance.context().get("git") or {})
     sections = [("summary", "Takeaways"), ("metrics", "Metrics"), ("performance", "CV vs test"),
-                ("roc", "ROC curves"), ("generalization", "Generalisation"), ("trainings", "Trainings"),
+                ("roc", "ROC curves"), ("generalization", "Generalisation"), ("misclassified", "Misclassified"),
+                ("trainings", "Trainings"),
                 ("shap", "SHAP agreement")]
     nav = "".join(f'<a href="#{k}">{v}</a>' for k, v in sections if k != "summary" or summary)
     return f"""<!DOCTYPE html>
@@ -1774,6 +1807,9 @@ unstable: with few subjects one or two patients move the AUC a lot.</p>
 
 <h2 id="generalization">Generalisation to other cohorts</h2>
 {generalization_section(entries, names, pos, neg)}
+
+<h2 id="misclassified">Misclassified subjects</h2>
+{misclassified_section(entries, names, pos, neg)}
 
 <h2 id="trainings">Trainings</h2>
 <div class="cards">{cards}</div>
