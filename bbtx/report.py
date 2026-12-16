@@ -1175,40 +1175,56 @@ def prob_chart(dataset: str, models: list[tuple[Entry, Generalization]], names: 
                pos: str, neg: str) -> str:
     """A row per model, a dot per subject at its predicted probability of the positive class,
     coloured by its true class; the 0.5 cut-off as a line. Dots on the wrong side of it are
-    the misclassified subjects."""
-    row, gap, left, w_plot, right, top = 20, 10, 170, 360, 14, 10
+    the misclassified subjects. Rows are grouped by training: a heading, a colour bar at the
+    left edge (away from the dots, whose colours are the classes) and alternate bands."""
+    row, head, gap, left, w_plot, right, top = 20, 22, 8, 130, 380, 14, 4
     suffix = _common_affix([e.cell_type for e, _ in models], suffix=True)
-    ys, yy, prev = [], top, None
-    for e, _ in models:
-        if prev is not None and e.training is not prev:
-            yy += gap                                # a little space between trainings
-        ys.append(yy + row / 2)
-        yy += row
-        prev = e.training
-    height = yy + 40
-    svg = Svg(left + w_plot + right, int(height), f"Predicted probabilities on {dataset}")
+    groups = []                                     # [training, color, [(entry, gen)]]
+    for e, g in models:
+        if groups and groups[-1][0] is e.training:
+            groups[-1][2].append((e, g))
+        else:
+            groups.append([e.training, e.color, [(e, g)]])
     x = lambda v: left + v * w_plot  # noqa: E731
+    parts, yy = [], top
+    for k, (training, color, rows) in enumerate(groups):
+        y0 = yy
+        h = head + row * len(rows)
+        if k % 2 == 0:
+            parts.append(f'<rect class="band" x="0" y="{y0}" width="{left + w_plot + right}" '
+                         f'height="{h}" rx="6"/>')
+        name = names[training.training_id]
+        parts.append(f'<rect class="gbar" {_c(color)} x="0" y="{y0 + 3}" width="4" height="{h - 6}" rx="2"/>'
+                     f'<text class="ghead" x="12" y="{y0 + 15}" data-tip="{esc(name)}">'
+                     f'{esc(name if len(name) <= 40 else name[:39] + "…")}</text>')
+        yy += head
+        for e, g in rows:
+            cy = yy + row / 2
+            ct = e.cell_type[:len(e.cell_type) - len(suffix)] if suffix else e.cell_type
+            dots = []
+            for sub, y, prob in g.metrics["points"]:
+                truth = pos if y == 1 else neg
+                wrong = (prob >= 0.5) != (y == 1)
+                tip = (f"{name} · {e.cell_type}: {sub + ', ' if sub else ''}{truth}, "
+                       f"p({pos}) = {prob:.2f}" + (" (misclassified)" if wrong else ""))
+                dots.append(f'<circle class="pdot {"pos" if y == 1 else "neg"}" cx="{x(prob):.1f}" '
+                            f'cy="{cy:.1f}" r="4" data-tip="{esc(tip)}"/>')
+            parts.append(f'<line class="rowline" x1="{x(0)}" x2="{x(1)}" y1="{cy:.1f}" y2="{cy:.1f}"/>'
+                         f'<text class="tick" x="20" y="{cy + 4:.1f}" data-tip="{esc(e.cell_type)}">'
+                         f'{esc(ct if len(ct) <= 18 else ct[:17] + "…")}</text>' + "".join(dots))
+            yy += row
+        yy += gap
+    yy -= gap
+    svg = Svg(left + w_plot + right, int(yy + 40), f"Predicted probabilities on {dataset}")
     for t in (0, 0.25, 0.5, 0.75, 1):
         svg.add(f'<line class="{"thr" if t == 0.5 else "grid"}" x1="{x(t):.1f}" x2="{x(t):.1f}" '
-                f'y1="{top - 4}" y2="{yy + 2}"/>')
+                f'y1="{top}" y2="{yy + 2}"/>')
         svg.add(f'<text class="tick" x="{x(t):.1f}" y="{yy + 16}" text-anchor="middle">{t:g}</text>')
     svg.add(f'<text class="axis-title" x="{x(0.5):.1f}" y="{yy + 33}" text-anchor="middle">'
             f'predicted probability of {esc(pos)}</text>')
-    for (e, g), cy in zip(models, ys):
-        ct = e.cell_type[:len(e.cell_type) - len(suffix)] if suffix else e.cell_type
-        label = f"{names[e.training.training_id]} · {ct}"
-        short = label if len(label) <= 28 else label[:27] + "…"
-        dots = []
-        for sub, y, prob in g.metrics["points"]:
-            truth = pos if y == 1 else neg
-            wrong = (prob >= 0.5) != (y == 1)
-            tip = (f"{sub + ': ' if sub else ''}{truth}, p({pos}) = {prob:.2f}"
-                   + (" (misclassified)" if wrong else ""))
-            dots.append(f'<circle class="pdot {"pos" if y == 1 else "neg"}" cx="{x(prob):.1f}" '
-                        f'cy="{cy + (-3.5 if y == 1 else 3.5):.1f}" r="3.5" data-tip="{esc(tip)}"/>')
-        # no training colour here: the dots' colours are the true classes
-        svg.add(f'<g><text class="tick" x="0" y="{cy + 4:.1f}" data-tip="{esc(label)}">{esc(short)}</text>'
-                + "".join(dots) + '</g>')
+    # bands first, then grid and cut-off, then the rows on top
+    svg.parts = [p for p in parts if 'class="band"' in p] + svg.parts + [
+        p for p in parts if 'class="band"' not in p]
     return str(svg)
 
 
@@ -1727,7 +1743,9 @@ td.best{font-weight:700}td.best:before{content:"● ";color:var(--badge-offer-fg
 .charts{display:grid;gap:14px 28px;align-items:start}.charts>div{min-width:0}.charts.perf{grid-template-columns:repeat(auto-fill,minmax(min(600px,100%),1fr))}.charts.rocs{grid-template-columns:repeat(auto-fill,minmax(min(330px,100%),1fr))}
 .charts.probs{grid-template-columns:repeat(auto-fill,minmax(min(560px,100%),1fr))}
 .thr{stroke:var(--foreground);stroke-width:1.2;stroke-dasharray:3 3;opacity:.7}
-.pdot{stroke:var(--card);stroke-width:.8;opacity:.85}.pdot.pos{fill:var(--pos)}.pdot.neg{fill:var(--neg)}
+.band{fill:var(--secondary);opacity:.55}.gbar{fill:var(--c)}.ghead{fill:var(--foreground);font-size:12px;font-weight:600}
+.rowline{stroke:var(--border);stroke-width:1;opacity:.6}
+.pdot{fill-opacity:.4;stroke:none}.pdot:hover{fill-opacity:1}.pdot.pos{fill:var(--pos)}.pdot.neg{fill:var(--neg)}
 
 .charts .legend{font-size:12px}
 svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
