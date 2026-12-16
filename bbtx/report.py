@@ -1000,19 +1000,48 @@ def _p(value) -> str:
     return "–" if math.isnan(v) else f"{v:.3f}" if v >= 0.001 else "<0.001"
 
 
-def _always_wrong(entries: list[Entry]) -> dict[str, list[tuple[str, int, int]]]:
-    """Per cohort: subjects misclassified by every evaluation that lists subjects."""
-    by_cohort: dict[str, list[dict]] = {}
+def _always_wrong(e: Entry, dataset: str) -> tuple[int, list[tuple[str, int]]] | None:
+    """Subjects misclassified by every evaluation of this entry on this dataset that lists
+    subjects, and how many evaluations that is; None if none lists them."""
+    runs = [{w[0]: w[1] for w in g.metrics["wrong"]}
+            for g in e.gens if g.dataset == dataset and "wrong" in g.metrics]
+    if not runs:
+        return None
+    common = set.intersection(*(set(r) for r in runs))
+    return len(runs), sorted((sub, runs[0][sub]) for sub in common)
+
+
+def _always_wrong_table(entries: list[Entry], names: dict, pos: str, neg: str) -> str:
+    """Model x generalisation dataset: the subjects that model always gets wrong there."""
+    datasets = sorted({g.dataset for e in entries for g in e.gens})
+    label = lambda y: pos if y == 1 else neg  # noqa: E731
+    rows = []
     for e in entries:
-        for g in e.gens:
-            if "wrong" in g.metrics:
-                by_cohort.setdefault(g.dataset, []).append({w[0]: w[1] for w in g.metrics["wrong"]})
-    out = {}
-    for cohort, sets in by_cohort.items():
-        if len(sets) >= 2:
-            common = set.intersection(*(set(w) for w in sets))
-            out[cohort] = sorted((sub, sets[0][sub], len(sets)) for sub in common)
-    return out
+        if not e.gens:
+            continue
+        cells = []
+        for d in datasets:
+            aw = _always_wrong(e, d)
+            if aw is None:
+                cells.append('<td class="muted">–</td>')
+                continue
+            n_runs, subs = aw
+            runs = f' <span class="muted small">(all {n_runs} runs)</span>' if n_runs > 1 else ""
+            cells.append('<td>' + (", ".join(
+                f"{esc(sub)} <span class='muted'>(true {esc(label(y))})</span>" for sub, y in subs)
+                or '<span class="muted">none</span>') + runs + '</td>')
+        rows.append(f'<tr><td><i class="swatch" {_c(e.color)}></i>{esc(names[e.training.training_id])}</td>'
+                    f'<td>{esc(e.cell_type)}</td>' + "".join(cells) + '</tr>')
+    if not rows:
+        return ""
+    return ('<h3>Misclassified subjects</h3>'
+            '<p class="muted small">Subjects each model gets wrong on each cohort (where a model was '
+            'evaluated on a cohort more than once: those every run gets wrong). Subjects that many '
+            'models get wrong are worth a look (metadata, cell counts, cell-type composition). '
+            '– : no subject-level predictions.</p>'
+            '<div class="table-wrap"><table class="metrics"><thead><tr><th>Training</th><th>Cell type</th>'
+            + "".join(f'<th>{esc(d)}</th>' for d in datasets)
+            + '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
 
 
 def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
@@ -1043,15 +1072,6 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
         return ('<p class="callout">No generalisation evaluations are recorded for these trainings '
                 'yet. Run <code>binn/binn_generalize.ipynb</code> for a training and it will show '
                 'up here.</p>')
-    notes = []
-    for cohort, subs in _always_wrong(entries).items():
-        label = lambda y: pos if y == 1 else neg  # noqa: E731
-        notes.append(f'<p class="small">Misclassified by all {subs[0][2] if subs else ""} models on '
-                     f'<b>{esc(cohort)}</b>: '
-                     + (", ".join(f"{esc(sub)} <span class='muted'>(true {esc(label(y))})</span>"
-                                  for sub, y, _ in subs) if subs else "none")
-                     + ". Subjects every model gets wrong are worth a look (metadata, cell counts, "
-                       "cell-type composition).</p>")
     return ('<div class="table-wrap"><table class="metrics sortable"><thead><tr><th>Training</th>'
             '<th>Cell type</th><th>Cohort</th>'
             '<th data-tip="the CV estimate of the ROSMAP AUC (mean over the outer folds)">ROSMAP CV AUC</th>'
@@ -1064,7 +1084,8 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
             '<th>n</th><th>Evaluation</th></tr></thead><tbody>' + "".join(rows)
             + "</tbody></table></div>"
             '<p class="muted small">With few subjects the intervals are wide: overlapping '
-            'intervals mean the models cannot be ranked on this cohort.</p>' + "".join(notes))
+            'intervals mean the models cannot be ranked on this cohort.</p>'
+            + _always_wrong_table(entries, names, pos, neg))
 
 
 def _shap_legend(pos: str, neg: str) -> str:
