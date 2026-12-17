@@ -50,6 +50,7 @@ def run_CV_nested_HVG_sel(
     n_layers : int = 4,
     batch_size: int = 32,
     activation_fn = nn.Tanh(),
+    stop_metric: str | None = None,
     k_outer: int = 5,
     k_inner: int = 5,
     epochs: int = 150,
@@ -60,7 +61,9 @@ def run_CV_nested_HVG_sel(
     ) -> tuple[np.ndarray, list[dict], pd.DataFrame]:
     """Nested CV with gene selection inside each outer fold. Returns the outer-fold scores
     (in eval_metric), the hyperparameters chosen per outer fold, and the out-of-fold
-    predictions (subject, fold, y_true, y_prob): pass the last to dh.nested_cv_result."""
+    predictions (subject, fold, y_true, y_prob): pass the last to dh.nested_cv_result.
+    stop_metric picks the number of epochs in the inner tuning (None: eval_metric does),
+    see dh.run_cross_validation."""
 
     metric = dh.get_metric(eval_metric)
     subj = adata.obs[['subject', 'label']].drop_duplicates().reset_index(drop=True)
@@ -85,7 +88,7 @@ def run_CV_nested_HVG_sel(
         best = dh.hyperparameter_tuning_optuna(
             data['train'], in_features, layers_list, tensor_masks, device, 
             metric=metric, batch_size=batch_size, activation_fn=activation_fn,
-            k=k_inner, epochs=epochs, n_trials=n_trials
+            k=k_inner, epochs=epochs, n_trials=n_trials, stop_metric=stop_metric
         )
 
         # refit a fresh model on all of outer train

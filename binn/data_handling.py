@@ -771,25 +771,35 @@ def run_cross_validation(
         dropout=0.5,
         activation_fn=nn.Tanh(),
         k=5, 
-        epochs=150) -> tuple[np.ndarray, int]:
+        epochs=150,
+        stop_metric: Union[str, Metric, None] = None,
+        with_stop_scores: bool = False) -> tuple:
     """
     Cross validate BINN
     Args:
         adata(ad.Anndata): global concatenated anndata
         k(int): number of cross-val splits
         epochs(int): 
+        metric: the metric the folds are scored by (what the tuning optimises)
+        stop_metric: the metric that picks the epoch, e.g. 'log_loss' to stop before the
+            outputs saturate at 0 and 1 while the tuning still optimises metric.
+            None: metric picks the epoch as well
+        with_stop_scores(bool): also return the per fold stop_metric at the chosen epoch
 
     Returns:
-        Per fold AUCs at a shared epoch, and the epoch (1-indexed, number of epochs to train)
+        Per fold scores in metric at a shared epoch, and the epoch (1-indexed, number of
+        epochs to train); with with_stop_scores, the per fold stop_metric scores as well
     """
     metric = get_metric(metric)  # accept a name like 'roc_auc' as well as a Metric
+    stop = get_metric(stop_metric) if stop_metric is not None else metric
 
     # Prepare indices and labels
     X_indices = np.arange(adata.n_obs)
     y_labels = adata.obs['AD_status'].values.astype(float)
     
     skf = StratifiedKFold(n_splits=k, shuffle=True, random_state=42)
-    curves = np.zeros((k, epochs))
+    curves = np.zeros((k, epochs))       # metric per fold and epoch
+    stop_curves = np.zeros((k, epochs))  # stop_metric per fold and epoch
 
     for fold, (train_idx, val_idx) in enumerate(skf.split(X_indices, y_labels)):     
         # Create subsets
@@ -817,9 +827,13 @@ def run_cross_validation(
         for epoch in range(epochs):
             bt.train_one_epoch(binn, train_loader, criterion, optimizer, device)
             scheduler.step()
-            curves[fold, epoch] = evaluate_model(binn, val_loader, device, metric)[2]
+            probs, targets, curves[fold, epoch] = evaluate_model(binn, val_loader, device, metric)
+            stop_curves[fold, epoch] = stop(targets, probs) if stop is not metric else curves[fold, epoch]
             
-    best_epoch = metric.best_index(curves.mean(axis=0))
+    # the epoch is picked on the stop_metric curve; the folds are scored in metric at it
+    best_epoch = stop.best_index(stop_curves.mean(axis=0))
+    if with_stop_scores:
+        return curves[:, best_epoch], best_epoch + 1, stop_curves[:, best_epoch]
     return curves[:, best_epoch], best_epoch + 1
 
 def evaluate_model(model, test_loader, device, metric: Metric):
@@ -938,6 +952,7 @@ def run_CV_nested(
     eval_metric: str,
     batch_size: int = 32,
     activation_fn=nn.Tanh(),
+    stop_metric: str | None = None,
     k_outer: int = 5,
     k_inner: int = 5,
     epochs: int = 150,
@@ -948,7 +963,8 @@ def run_CV_nested(
     ) -> tuple[np.ndarray, list[dict], pd.DataFrame]:
     """Nested CV. Returns the outer-fold scores (in eval_metric), the hyperparameters
     chosen per outer fold, and the out-of-fold predictions (subject, fold, y_true, y_prob):
-    pass the last to nested_cv_result."""
+    pass the last to nested_cv_result. stop_metric picks the number of epochs in the inner
+    tuning (None: eval_metric does), see run_cross_validation."""
 
     metric = get_metric(eval_metric)
 
@@ -963,7 +979,7 @@ def run_CV_nested(
         best = hyperparameter_tuning_optuna(
             outer_train, in_features, layers_list, tensor_masks, device, 
             metric=metric, batch_size=batch_size, activation_fn=activation_fn,
-            k=k_inner, epochs=epochs, n_trials=n_trials
+            k=k_inner, epochs=epochs, n_trials=n_trials, stop_metric=stop_metric
         )
 
         # refit a fresh model on all of outer train
@@ -1005,11 +1021,15 @@ def hyperparameter_tuning_optuna(adata,
                                 activation_fn=nn.Tanh(),
                                 k=5, 
                                 epochs=150,
-                                n_trials=30) -> dict:
+                                n_trials=30,
+                                stop_metric: Union[str, Metric, None] = None) -> dict:
     """
-    Hyperparameter tune the BINN model in regard to learning rate and weight decay
+    Hyperparameter tune the BINN model in regard to learning rate, weight decay and dropout.
+    Trials are ranked by metric; stop_metric (if given) picks each trial's number of epochs,
+    see run_cross_validation
     """
     metric = get_metric(metric)
+    stop = get_metric(stop_metric) if stop_metric is not None else None
 
     def objective(trial) -> float:
         hp = dict(
@@ -1018,12 +1038,14 @@ def hyperparameter_tuning_optuna(adata,
             dropout = trial.suggest_float("dropout", 0.1, 0.5, log=True)
         )
 
-        fold_scores, best_epoch = run_cross_validation(
+        fold_scores, best_epoch, stop_scores = run_cross_validation(
             adata, in_features, layers_list, tensor_masks, device, metric=metric,
-            batch_size=batch_size, activation_fn=activation_fn, k=k, epochs=epochs, **hp
+            batch_size=batch_size, activation_fn=activation_fn, k=k, epochs=epochs,
+            stop_metric=stop, with_stop_scores=True, **hp
         )
 
         trial.set_user_attr("best_epoch", best_epoch)
+        trial.set_user_attr("stop_score", float(np.mean(stop_scores)))
         return float(np.mean(fold_scores))
 
     # Create the study and optimize!
@@ -1033,13 +1055,18 @@ def hyperparameter_tuning_optuna(adata,
     study.optimize(objective, n_trials=n_trials)
     best = study.best_trial
 
-    print(f"Best {metric.name}: {best.value:.4f} at epoch {best.user_attrs['best_epoch']}, "
-          f"params={best.params}")
-    return {**best.params,
-            "epochs": best.user_attrs["best_epoch"],
-            "tune_total_epochs": epochs,
-            "metric": metric.name,
-            "cv_score": best.value}
+    stopped_by = (f" (epoch by {stop.name}: {best.user_attrs['stop_score']:.4f})"
+                  if stop is not None else "")
+    print(f"Best {metric.name}: {best.value:.4f} at epoch {best.user_attrs['best_epoch']}"
+          f"{stopped_by}, params={best.params}")
+    out = {**best.params,
+           "epochs": best.user_attrs["best_epoch"],
+           "tune_total_epochs": epochs,
+           "metric": metric.name,
+           "cv_score": best.value}
+    if stop is not None:   # only then, so trainings without a stop metric log as before
+        out.update(stop_metric=stop.name, cv_stop_score=best.user_attrs["stop_score"])
+    return out
 
 def save_test_results(model, test_loader, device, input_info, save_path: Path, time: str) -> pd.DataFrame:
     """
