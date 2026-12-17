@@ -1,8 +1,5 @@
 # Biologically Informed Neural Network (BINN)
-Classifying Cellular States from Gene Expression with Interpretable Machine Learning
-
-Nu kör vi!
-
+In this project we create a Biologically Informed Neural Network (BINN) that predicts Alzheimer's disease staus from single cell RNA sequencing data (prefrontal cortex, ROSMAP). Network layers are masked by Reactome pathways, in order to make the results interpretable with SHAP. The model is evaluated with held out test data and external cohorts (gse157827 and gse174367).
 
 ## Setup
 Each clone of the repo gets its own virtual environment, with the project's helper
