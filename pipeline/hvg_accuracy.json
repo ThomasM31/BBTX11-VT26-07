@@ -1,0 +1,38 @@
+{
+  "name": "hvg_accuracy",
+  "location": "workstation",
+  "note": "500 and 1000 HVGs selected in CV, hyperparameters ranked by accuracy, with and without log loss picking the number of epochs",
+
+  "rosmap_run": {"variant": "pseudo_non_hvg", "params": "mg_200_mc_200", "run_id": null},
+
+  "training_defaults": {},
+  "trainings": [
+    {"key": "hvg500_accuracy",
+     "params": {"N_HVGS": 500, "EVAL_METRIC": "accuracy", "STOP_METRIC": null,
+                "LABEL": "HVG500_accuracy",
+                "NOTE": "Selects 500 HVGs. Ranks hyperparameters and picks the number of epochs by accuracy."}},
+    {"key": "hvg500_accuracy_logloss",
+     "params": {"N_HVGS": 500, "EVAL_METRIC": "accuracy", "STOP_METRIC": "log_loss",
+                "LABEL": "HVG500_accuracy_log_loss",
+                "NOTE": "Selects 500 HVGs. Ranks hyperparameters by accuracy, picks the number of epochs by log loss."}},
+    {"key": "hvg1000_accuracy",
+     "params": {"N_HVGS": 1000, "EVAL_METRIC": "accuracy", "STOP_METRIC": null,
+                "LABEL": "HVG1000_accuracy",
+                "NOTE": "Selects 1000 HVGs. Ranks hyperparameters and picks the number of epochs by accuracy."}},
+    {"key": "hvg1000_accuracy_logloss",
+     "params": {"N_HVGS": 1000, "EVAL_METRIC": "accuracy", "STOP_METRIC": "log_loss",
+                "LABEL": "HVG1000_accuracy_log_loss",
+                "NOTE": "Selects 1000 HVGs. Ranks hyperparameters by accuracy, picks the number of epochs by log loss."}}
+  ],
+
+  "generalization": {
+    "datasets": ["gse157827", "gse174367"],
+    "scale_with": ["cohort", "training"],
+    "preprocess_params": {},
+    "evaluate_params": {}
+  },
+
+  "shap": {"enabled": true, "sankey_top_n": 10},
+
+  "report": {"enabled": true, "title": "500 vs 1000 HVGs, accuracy, with and without log loss stopping", "args": []}
+}

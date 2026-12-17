@@ -175,6 +175,56 @@ its run. `based_on=run` picks only those made for the run itself. An evaluation
 refuses a cohort run that was made for anything else, since its genes would not
 match the model.
 
+### Running several trainings in one go (training → generalisation → SHAP)
+[pipeline/run_pipeline.py](pipeline/run_pipeline.py) runs the notebooks without opening
+them, for every training listed in a *plan*, e.g.
+[pipeline/hvg_accuracy.json](pipeline/hvg_accuracy.json) (500 and 1000 HVGs, accuracy,
+with and without `STOP_METRIC = "log_loss"`). For each training, one after another:
+1. **train:** [binn_pipeline_nestedCV_noHVG.ipynb](binn/binn_pipeline_nestedCV_noHVG.ipynb)
+   with the training's `params` (and `training_defaults`) set in the notebook.
+2. **generalize:** for each dataset in `generalization.datasets` and each `scale_with`
+   (`"cohort"`, `"training"`): [preprocess_generalize.ipynb](preprocessing/preprocess_generalize.ipynb)
+   makes a cohort run for this training, then [binn_generalize.ipynb](binn/binn_generalize.ipynb)
+   evaluates the training on exactly that run. Each cohort must be annotated first
+   (`raw/all_cells_combined.h5ad` etc.); this is checked before anything starts.
+3. **shap:** SHAP (`shap_analysis.shap_pipeline`), beeswarm/violin plots and the top-n
+   Sankey, per cell type. The FYN / process Sankeys of `run_shap_pipeline.ipynb` are not made.
+
+```
+python pipeline/run_pipeline.py pipeline/hvg_accuracy.json --dry-run    # check the plan, list the steps
+nohup python pipeline/run_pipeline.py pipeline/hvg_accuracy.json > hvg_accuracy.log 2>&1 &
+```
+- **The notebooks are run as they are in the repo,** each in a fresh kernel. Only the
+  lines that set the plan's parameters (`NAME = ...` at the start of a line, which must
+  be there exactly once) and the `project = Project.at(...)` line are replaced. So
+  changing a default in a notebook changes it for the pipeline too. Any such parameter
+  can go in a plan, e.g. `"MAX_EPOCHS": 100` or `"cell_types": [...]` in `training_defaults`.
+- **One data root** for every step: `--location`, else the plan's `"location"`
+  (`"workstation"`, the shared folder, in `hvg_accuracy.json`), else `BBTX_DATA_ROOT` /
+  `BBTX_LOCATION`. The notebooks' own `Project.at(...)` is replaced by it.
+- **The ROSMAP run** is the latest finished `rosmap_run` (or its `run_id`), chosen once
+  at the start, so all trainings use the same one.
+- **Records:** `<data root>/pipelines/<pipeline_id>/state.json` holds the plan and each
+  step's status and the training, cohort run and evaluation ids it made; `logs/` the
+  executed notebooks with their outputs. Trainings, cohort runs and evaluations get the
+  pipeline id in their note.
+- **Resuming:** `python pipeline/run_pipeline.py pipeline/hvg_accuracy.json --resume <pipeline_id>`
+  (the plan file gives the location; the command is printed when the pipeline starts). Finished steps
+  are skipped. A stopped training is continued (`RESUME_TRAINING_ID`), also after the
+  process was killed. A stopped cohort run or evaluation is made again. The plan saved
+  in `state.json` is used, not the file.
+- **Failures:** the pipeline stops at the first failed step; `--keep-going` goes on with
+  the steps that don't depend on it. `--only generalize shap` and `--trainings KEY ...`
+  run part of a plan. To run generalisation and SHAP on an existing training, give
+  `"training_id"` in its plan entry instead of `params`.
+- **The report:** at the end, also after a failed step, it makes an HTML report with
+  `python -m bbtx.report` of the plan's finished trainings (metrics, generalisation with
+  both scalings, SHAP): `<data root>/pipelines/<pipeline_id>/report.html`. Its summary
+  box gives the plan's `note` and lists any steps that are not done. In the plan,
+  `report` sets the `title` and extra `args` for `bbtx.report` (e.g. `["--no-figures"]`),
+  or `"enabled": false`; `--no-report` skips it for one call. Resuming a finished
+  pipeline makes the report again.
+
 ### Failed runs and trainings
 A run or training that stops before `finish()` stays unfinished, so later steps
 never use it. To also record *why* it stopped, put the work inside
