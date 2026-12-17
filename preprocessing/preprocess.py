@@ -668,6 +668,92 @@ def standardize(adata: ad.AnnData, scaler: Union[StandardScaler, None] = None):
         adata.X = scaler.transform(adata.X)
         return adata
 
+
+# --- a standardization as a table: gene, mean, scale -----------------------------------
+# A fitted StandardScaler knows only column positions; the table names the genes, so it
+# can be applied to another dataset whose columns are in another order (generalisation).
+
+def scaler_frame(scaler: StandardScaler, genes) -> pd.DataFrame:
+    """A fitted scaler as a table with one row per gene: ``gene, mean, scale``
+    (``genes`` in the order of the columns it was fit on)."""
+    genes = [str(g) for g in genes]
+    if len(genes) != len(scaler.mean_):
+        raise ValueError(f"{len(genes)} genes for a scaler fit on {len(scaler.mean_)} columns")
+    return pd.DataFrame({"gene": genes, "mean": scaler.mean_, "scale": scaler.scale_})
+
+
+def save_scaler(scaler: StandardScaler, genes, path: Path) -> Path:
+    """Save a fitted scaler as ``gene, mean, scale`` (see ``scaler_frame``)."""
+    scaler_frame(scaler, genes).to_csv(path, index=False)
+    return path
+
+
+def read_scaler(path: Path) -> pd.DataFrame:
+    """A table written by ``save_scaler``."""
+    return pd.read_csv(path, dtype={"gene": str})
+
+
+def standardize_with(adata: ad.AnnData, stats: pd.DataFrame) -> ad.AnnData:
+    """Standardize ``adata`` with another dataset's mean and scale per gene (a table from
+    ``scaler_frame`` / ``read_scaler``), matched by gene name. Every gene of ``adata`` must
+    be in ``stats``."""
+    stats = stats.drop_duplicates("gene").set_index("gene")
+    missing = [g for g in adata.var_names if g not in stats.index]
+    if missing:
+        raise ValueError(f"{len(missing)} genes have no mean and scale, e.g. "
+                         + ", ".join(missing[:5]))
+    s = stats.loc[adata.var_names]
+    X = adata.X.toarray() if hasattr(adata.X, "toarray") else np.asarray(adata.X)
+    print("Standardizing with the training data's mean and scale per gene...")
+    adata.X = ((X - s["mean"].to_numpy()) / s["scale"].to_numpy()).astype(X.dtype, copy=False)
+    return adata
+
+
+def scaler_from_train_file(path: Path) -> pd.DataFrame:
+    """Rebuild the standardization of a run's ``<cell_type>_train_preprocessed.h5ad``
+    (preprocess_full.ipynb), for runs made before it was saved as ``<cell_type>_scaler.csv``.
+
+    The file keeps the per-subject means before normalization in ``layers['mean']``, so
+    normalizing, log-transforming and fitting a scaler on them as the preprocessing did
+    gives the same mean and scale. Checked against the file's standardized ``X``."""
+    train = ad.read_h5ad(path)
+    if "mean" not in train.layers:
+        raise ValueError(f"{path.name} has no 'mean' layer: its standardization cannot be "
+                         "rebuilt")
+    raw = train.layers["mean"]
+    a = ad.AnnData(X=raw.toarray() if hasattr(raw, "toarray") else np.array(raw),
+                   obs=pd.DataFrame(index=train.obs_names), var=pd.DataFrame(index=train.var_names))
+    sc.pp.normalize_total(a, target_sum=1e4)
+    sc.pp.log1p(a)
+    scaler = StandardScaler(with_mean=True, with_std=True).fit(a.X)
+    X = train.X.toarray() if hasattr(train.X, "toarray") else np.asarray(train.X)
+    if not np.allclose(scaler.transform(a.X), X, atol=1e-3):
+        raise ValueError(f"Rebuilding the standardization of {path.name} does not reproduce "
+                         "its data: it was not made by preprocess_full.ipynb")
+    return scaler_frame(scaler, train.var_names)
+
+
+def training_scaler(training, cell_type: str) -> tuple[pd.DataFrame, str]:
+    """The mean and scale per gene (``gene, mean, scale``) that standardized the data a
+    training's model for ``cell_type`` was trained on, and where they came from.
+
+    In order: the saved table (``training.scaler_file``); for trainings that pick their
+    own genes, the scaler in their ``*_artifacts_*.joblib``; else rebuilt from the run's
+    train file (``scaler_from_train_file``)."""
+    f = training.scaler_file(cell_type)
+    if f.exists():
+        return read_scaler(f), f.name
+    if training.selects_genes:
+        art = training.artifacts_file(cell_type)
+        if not art.exists():
+            raise FileNotFoundError(f"Neither {f.name} nor {art.name} in {training.models}")
+        import joblib
+        artifacts = joblib.load(art)
+        # fold_prep.preprocess_split fits it on the HVGs, in the order they are listed
+        return scaler_frame(artifacts["scaler"], artifacts["hvgs"]), art.name
+    train_file = training.processed_file(cell_type, "train")
+    return scaler_from_train_file(train_file), f"rebuilt from {train_file.name}"
+
 def add_metadata(
         datasets: dict, 
         filepath: Path, 

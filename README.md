@@ -144,7 +144,21 @@ first is done once per cohort, the other two for each training:
    - **Cell types:** every cell type the training has a model for (or `CELL_TYPES`),
      each from its file in `raw/`. `run.json` records which annotation run made them.
      `min_cells_per_subject` applies per cell type, so a rare type can have fewer subjects.
-   - **Standardization:** on the cohort's own subjects.
+   - **Standardization** (`SCALE_WITH`), after normalization and log1p:
+     - `"cohort"` (default): on the cohort's own subjects.
+     - `"training"`: with the mean and sd per gene of the ROSMAP data the model was
+       trained on, as its ROSMAP test set was. They come from `training.scaler_file(cell_type)`:
+       the run's `processed/<CELL_TYPE>_scaler.csv` (written by `preprocess_full.ipynb`), or
+       for HVG selection inside CV the training's `models/<started_as>_scaler_<data_info>.csv`.
+       Older runs and trainings have no such file: `preprocess.training_scaler` then rebuilds
+       it from the run's train file (its unscaled `mean` layer) or takes it from the
+       training's `*_artifacts_*.joblib`.
+
+     `run.json` records the choice under `scale_with`. To compare the two for one training,
+     make a cohort run of each and evaluate the training on both (`SCALE_WITH` in
+     `binn_generalize.ipynb` picks the latest run of a kind). The report then shows each
+     scaling as its own cohort (`gse157827 · scaled on itself`, `gse157827 · scaled with
+     training data`): columns, ROC curves and probability plots side by side.
 2. **[binn_generalize.ipynb](binn/binn_generalize.ipynb)** tests the training on it.
    This works for every training notebook: CV, nested CV, and nested CV with HVG
    selection. Its results go into the training itself, next to the ROSMAP

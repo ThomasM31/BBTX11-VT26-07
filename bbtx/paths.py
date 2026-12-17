@@ -84,6 +84,7 @@ Typical use::
     training.mask_files("Mic_combined")              # layer 0, 1, ... in order
     training.processed_file("Mic_combined", "train")
     training.model_file("Mic_combined")              # <started_as>_final_model_<data_info>.pt
+    training.scaler_file("Mic_combined")             # gene, mean, scale of its training data
 
     # generalisability: preprocess another cohort for a training's genes, then test it.
     # based_on=training; runs based on the training's run also count for it.
@@ -808,6 +809,21 @@ class Training(_Record):
     def hvgs_file(self, cell_type: str) -> Path:
         """The genes a gene-selecting training chose: ``models/<started_as>_hvgs_<data_info>.csv``."""
         return self.models / f"{self.settings['started_as']}_hvgs_{self.data_info(cell_type)}.csv"
+
+    def artifacts_file(self, cell_type: str) -> Path:
+        """What a gene-selecting training fit on its data (HVGs, scaler, ...):
+        ``models/<started_as>_artifacts_<data_info>.joblib``."""
+        return self.models / f"{self.settings['started_as']}_artifacts_{self.data_info(cell_type)}.joblib"
+
+    def scaler_file(self, cell_type: str) -> Path:
+        """The mean and scale per gene that standardized the model's training data
+        (``gene, mean, scale``): for gene-selecting trainings their own
+        ``models/<started_as>_scaler_<data_info>.csv``, else the run's
+        ``processed/<cell_type>_scaler.csv``. Older trainings and runs have none:
+        ``preprocess.training_scaler`` then rebuilds it."""
+        if self.selects_genes:
+            return self.models / f"{self.settings['started_as']}_scaler_{self.data_info(cell_type)}.csv"
+        return self.run.dir / "processed" / f"{cell_type}_scaler.csv"
 
     @property
     def generalization(self) -> Path:

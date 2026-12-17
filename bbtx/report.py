@@ -87,12 +87,28 @@ def fmt(value, digits: int = 3) -> str:
 
 # =========================================================================== data
 
+# how a cohort was standardized (its run's settings["scale_with"]): runs made before the
+# setting existed were standardized on the cohort itself
+SCALINGS = {"cohort": "scaled on itself", "training": "scaled with training data"}
+
+
 @dataclass
 class Generalization:
     evaluation: Evaluation
     dataset: str
     metrics: dict
     finished: bool
+    scale_with: str = "cohort"
+    # what charts and tables group by: the dataset, plus its scaling where evaluations of
+    # both kinds are shown (set by collect, see _name_cohorts)
+    cohort: str = ""
+
+    def __post_init__(self):
+        self.cohort = self.cohort or self.dataset
+
+    @property
+    def scaling(self) -> str:
+        return SCALINGS.get(self.scale_with, f"scaled with {self.scale_with}")
 
 
 @dataclass
@@ -309,8 +325,31 @@ def _generalizations(training: Training, cell_type: str) -> list[Generalization]
         computed = _read_predictions(_find_predictions(
             ev.dir / "results", training.model, cell_type, None))
         metrics.update({k: v for k, v in computed.items() if v is not None})
-        out.append(Generalization(ev, ev.dataset, metrics, bool(ev.info.get("finished"))))
+        out.append(Generalization(ev, ev.dataset, metrics, bool(ev.info.get("finished")),
+                                  _scale_with(ev)))
     return out
+
+
+def _scale_with(ev: Evaluation) -> str:
+    """How the cohort data of an evaluation was standardized: "cohort" or "training"."""
+    if ev.settings.get("scale_with"):
+        return ev.settings["scale_with"]
+    try:
+        return ev.data_run.settings.get("scale_with") or "cohort"
+    except Exception:  # its cohort run renamed or not copied
+        return "cohort"
+
+
+def _name_cohorts(entries: list[Entry]) -> None:
+    """A dataset evaluated with more than one scaling becomes one cohort per scaling, e.g.
+    "gse157827 · scaled on itself" and "gse157827 · scaled with training data", so charts
+    and tables show them side by side instead of only the latest."""
+    gens = [g for e in entries for g in e.gens]
+    for dataset in {g.dataset for g in gens}:
+        same = [g for g in gens if g.dataset == dataset]
+        if len({g.scale_with for g in same}) > 1:
+            for g in same:
+                g.cohort = f"{dataset} · {g.scaling}"
 
 
 def collect(trainings: list[Training], cell_types: list[str] | None) -> list[Entry]:
@@ -336,6 +375,7 @@ def collect(trainings: list[Training], cell_types: list[str] | None) -> list[Ent
                 e.layered = _layered(shap_dir, cell_type)
                 e.pathway_shap = _pathway_shap(e.layered)
             entries.append(e)
+    _name_cohorts(entries)
     return entries
 
 
@@ -458,8 +498,8 @@ def score_chart(entries: list[Entry], names: dict, gen_datasets: list[str]) -> s
         for gen in e.gens:
             auc = _num(gen.metrics.get("roc_auc"))
             if not math.isnan(auc):
-                g.append(f'<rect class="gen {_gen_tone(gen.dataset, gen_datasets)}" x="{x(auc) - 5:.1f}" y="{y - 5}" width="10" height="10" '
-                         f'rx="2" data-tip="{esc(name)} · {esc(gen.dataset)} AUC {fmt(auc)}"/>')
+                g.append(f'<rect class="gen {_gen_tone(gen.cohort, gen_datasets)}" x="{x(auc) - 5:.1f}" y="{y - 5}" width="10" height="10" '
+                         f'rx="2" data-tip="{esc(name)} · {esc(gen.cohort)} AUC {fmt(auc)}"/>')
         g.append("</g>")
         svg.add("".join(g))
     return str(svg)
@@ -483,8 +523,9 @@ ROC_DASH = ("", "7 4", "1.5 4")  # held-out test, then the cohorts in gen_datase
 
 
 def _latest_gen(e: Entry, dataset: str, key: str) -> Generalization | None:
-    """The entry's last evaluation on the cohort that has ``key`` in its metrics."""
-    found = [g for g in e.gens if g.dataset == dataset and key in g.metrics]
+    """The entry's last evaluation on the cohort (``Generalization.cohort``) that has
+    ``key`` in its metrics."""
+    found = [g for g in e.gens if g.cohort == dataset and key in g.metrics]
     return found[-1] if found else None
 
 
@@ -978,7 +1019,7 @@ def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) ->
 
 
 def _gen_auc(e: Entry, dataset: str) -> float:
-    aucs = [_num(g.metrics.get("roc_auc")) for g in e.gens if g.dataset == dataset]
+    aucs = [_num(g.metrics.get("roc_auc")) for g in e.gens if g.cohort == dataset]
     aucs = [a for a in aucs if not math.isnan(a)]
     return aucs[-1] if aucs else math.nan
 
@@ -1003,7 +1044,7 @@ def stat_tiles(entries: list[Entry], names: dict) -> str:
     if gens:
         e, g = max(gens, key=lambda p: _num(p[1].metrics.get("roc_auc")))
         tiles.append((fmt(_num(g.metrics.get("roc_auc"))),
-                      f"best external AUC ({g.dataset}) · {names[e.training.training_id]}"))
+                      f"best external AUC ({g.cohort}) · {names[e.training.training_id]}"))
     return '<div class="tiles">' + "".join(
         f'<div class="tile"><div class="big">{esc(v)}</div><div class="muted">{esc(t)}</div></div>'
         for v, t in tiles) + "</div>"
@@ -1154,8 +1195,8 @@ def misclassified_section(entries: list[Entry], names: dict, pos: str = "AD",
         return out
 
     grids = []
-    for d in sorted({g.dataset for e in entries for g in e.gens}):
-        cohort = models(lambda e: [g.metrics for g in e.gens if g.dataset == d])
+    for d in sorted({g.cohort for e in entries for g in e.gens}):
+        cohort = models(lambda e: [g.metrics for g in e.gens if g.cohort == d])
         if cohort:
             grids.append(_miss_grid(esc(d), cohort, names, pos, neg, "not predicted on this cohort"))
     if not grids:
@@ -1234,7 +1275,7 @@ def probability_section(entries: list[Entry], names: dict, pos: str, neg: str) -
         order.setdefault(e.training.training_id, len(order))
     ordered = sorted(entries, key=lambda e: (order[e.training.training_id], _natural(e.cell_type)))
     charts = []
-    for d in sorted({g.dataset for e in entries for g in e.gens}):
+    for d in sorted({g.cohort for e in entries for g in e.gens}):
         models = [(e, g) for e in ordered if (g := _latest_gen(e, d, "points")) is not None]
         if models:
             charts.append(f'<div class="panel"><h4>{esc(d)}</h4>'
@@ -1263,7 +1304,7 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
             ref_note = "" if e.cv_is_auc else ' <span class="muted" data-tip="no CV AUC logged: Δ is against the single test split">(test)</span>'
             rows.append(
                 f'<tr><td><i class="swatch" {_c(e.color)}></i>{esc(names[e.training.training_id])}</td>'
-                f'<td>{esc(e.cell_type)}</td><td>{esc(g.dataset)}</td>'
+                f'<td>{esc(e.cell_type)}</td><td>{esc(g.cohort)}</td>'
                 f'<td class="num" data-sort="{ref}">{fmt(ref)}{ref_note}</td>'
                 f'<td class="num">{_auc_ci(e.test) if e.test.get("roc_auc") is not None else fmt(e.test_auc)}</td>'
                 f'<td class="num" data-sort="{auc}">{_auc_ci(g.metrics)}</td>'
@@ -1507,8 +1548,9 @@ def _cohort_run(g: Generalization) -> str:
         run = g.evaluation.data_run
     except Exception:  # renamed or not copied: the evaluation itself is still shown
         ref = g.evaluation.info.get("data_run") or {}
-        return f'cohort run <code>{esc(ref.get("run", "?"))}</code> <span class="muted">(not found)</span>'
-    bits = [f'cohort run <code>{esc(run.run_id)}</code>']
+        return (f'cohort run <code>{esc(ref.get("run", "?"))}</code> <span class="muted">(not found)'
+                f'</span> · {esc(g.scaling)}')
+    bits = [f'cohort run <code>{esc(run.run_id)}</code>', esc(g.scaling)]
     genes_from = run.settings.get("genes_from")
     prep = next((st.get("details") or {} for st in reversed(run.info.get("steps") or [])
                  if st.get("step") == "preprocessed"), {})
@@ -1541,7 +1583,7 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str,
     m = g.metrics
     ev = g.evaluation
     state = _state(ev)
-    tone = _gen_tone(g.dataset, gen_datasets)
+    tone = _gen_tone(g.cohort, gen_datasets)
     cm = _confusion(m["cm"], pos, neg, tone) if m.get("cm") else ""
     auc = _num(m.get("roc_auc"))
     ref, ref_kind = e.reference_auc
@@ -1567,7 +1609,7 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str,
     if ev.info.get("note"):
         lines.append(f'<span class="muted">note:</span> {esc(ev.info["note"])}')
     lines.append(_cohort_run(g))
-    return (f'<div class="ct gen"><h4>{esc(g.dataset)} · {esc(e.cell_type)} {_state_badge(state)}</h4>'
+    return (f'<div class="ct gen"><h4>{esc(g.cohort)} · {esc(e.cell_type)} {_state_badge(state)}</h4>'
             f'{cm}{_kv(rows, "pairs")}' + "".join(f'<p class="small">{line}</p>' for line in lines)
             + f'<p class="file muted">evaluation {esc(ev.evaluation_id)}</p></div>')
 
@@ -1877,7 +1919,7 @@ def render(project: Project, entries: list[Entry], *, title: str, summary: Path 
     cell_types = list(dict.fromkeys(e.cell_type for e in entries))
     # compare like with like: all results for one cell type next to each other
     entries = sorted(entries, key=lambda e: cell_types.index(e.cell_type))
-    gen_datasets = sorted({g.dataset for e in entries for g in e.gens})
+    gen_datasets = sorted({g.cohort for e in entries for g in e.gens})
     pnames = pathway_names(project)
 
     perf = []
