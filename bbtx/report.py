@@ -89,7 +89,7 @@ def fmt(value, digits: int = 3) -> str:
 
 # how a cohort was standardized (its run's settings["scale_with"]): runs made before the
 # setting existed were standardized on the cohort itself
-SCALINGS = {"cohort": "scaled on itself", "training": "scaled with training data"}
+SCALINGS = {"cohort": "scaled on itself", "training": "scaled on training data"}
 
 
 @dataclass
@@ -975,9 +975,13 @@ def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) ->
         head_tips.append(tip)
     head.append("n test")
     head_tips.append("test subjects (class 1 / total)")
+    # one column per cohort: the dataset on the first line, its scaling on the second
+    scale_of = {g.cohort: g.scaling for e in entries for g in e.gens}
+    head = [esc(h) for h in head]
     for ds in gen_datasets:
-        head.append(f"{ds} AUC")
-        head_tips.append(f"ROC AUC of the model on {ds} (generalisation)")
+        scaling = scale_of.get(ds, "")
+        head.append(f"{esc(_dataset_of(ds))}<br><span class=muted>{esc(scaling)}</span>")
+        head_tips.append(f"ROC AUC of the model on {_dataset_of(ds)}, {scaling} (generalisation)")
 
     # best CV AUC within each cell type. Only the CV estimate is highlighted: the test
     # and external columns are single small samples, whose maximum is mostly luck
@@ -1035,9 +1039,9 @@ def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) ->
         rows.append("<tr>" + "".join(r) + "</tr>")
     n_text = 4  # Training, Model, Preprocessing, Cell type; the rest are numbers, right-aligned
     ths = "".join(f'<th{" class=num" if i >= n_text else ""}'
-                  + (f' data-tip="{esc(tip)}"' if tip else "") + f'>{esc(h)}</th>'
+                  + (f' data-tip="{esc(tip)}"' if tip else "") + f'>{h}</th>'
                   for i, (h, tip) in enumerate(zip(head, head_tips)))
-    return (f'<div class="table-wrap"><table class="metrics sortable"><thead><tr>{ths}</tr></thead>'
+    return (f'<div class="table-wrap top-scroll"><table class="metrics sortable"><thead><tr>{ths}</tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div>')
 
 
@@ -1778,6 +1782,7 @@ details.shap>:last-child{margin-bottom:14px}
 .tile{background:var(--card);border-radius:12px;padding:14px 16px}
 .tile .big{font-size:28px;font-weight:650;font-variant-numeric:tabular-nums}.tile .muted{font-size:12.5px}
 .table-wrap{overflow-x:auto;background:var(--card);border-radius:12px}
+.scroll-top{overflow-x:auto;overflow-y:hidden;margin-bottom:4px}.scroll-top>div{height:1px}
 .miss-grids{display:flex;flex-wrap:wrap;gap:16px 24px;align-items:flex-start}.miss-grid{max-width:100%}
 .miss-grid h4{margin-top:4px}.miss-grid .table-wrap{width:fit-content;max-width:100%}
 .miss{width:auto}.miss th{position:static;vertical-align:bottom;padding:6px}.miss td{padding:4px 6px}table.miss td{vertical-align:middle}.miss .gs{border-left:1px solid var(--border)}
@@ -1882,6 +1887,13 @@ footer{margin-top:56px;font-size:12px;color:var(--muted-foreground)}
 """
 
 JS = """
+// wide tables: a second horizontal scroll bar above them, kept in step with the table's own
+document.querySelectorAll('.top-scroll').forEach(w=>{const bar=document.createElement('div');
+bar.className='scroll-top';const inner=document.createElement('div');bar.appendChild(inner);
+w.parentNode.insertBefore(bar,w);const fit=()=>{inner.style.width=w.scrollWidth+'px';
+bar.style.display=w.scrollWidth>w.clientWidth?'':'none'};fit();addEventListener('resize',fit);
+const sync=(a,b)=>()=>{if(b.scrollLeft!==a.scrollLeft)b.scrollLeft=a.scrollLeft};
+bar.addEventListener('scroll',sync(bar,w));w.addEventListener('scroll',sync(w,bar))});
 // misclassified grids: highlight the hovered model's column, as rows are on hover
 document.addEventListener('mouseover',e=>{const c=e.target.closest('.miss [data-col]');
 const t=c&&c.closest('table');document.querySelectorAll('.miss .col-hl').forEach(x=>{
