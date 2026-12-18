@@ -99,6 +99,8 @@ class Generalization:
     metrics: dict
     finished: bool
     scale_with: str = "cohort"
+    prediction_file: Path | None = None
+    metrics_cal: dict = field(default_factory=dict)   # metrics after temperature scaling
     # what charts and tables group by: the dataset, plus its scaling where evaluations of
     # both kinds are shown (set by collect, see _name_cohorts)
     cohort: str = ""
@@ -130,6 +132,11 @@ class Entry:
     gene_shap: pd.DataFrame | None = None          # gene, importance, direction
     pathway_shap: pd.DataFrame | None = None       # node, layer, weight, importance
     layered: pd.DataFrame | None = None            # shap_explanation_layered edges
+    # temperature scaling (see calibrate): T fitted on the nested CV out-of-fold predictions,
+    # and the test metrics with the scaled probabilities; None where not fitted
+    temperature: float | None = None
+    oof_file: Path | None = None
+    test_cal: dict = field(default_factory=dict)
 
     @property
     def cv_is_auc(self) -> bool:
@@ -255,15 +262,84 @@ def prediction_metrics(df: pd.DataFrame) -> dict:
     return out
 
 
-def _read_predictions(path: Path | None) -> dict:
+def _read_df(path: Path | None) -> pd.DataFrame | None:
+    """A predictions file with y_true and y_prob, or None."""
     if path is None:
-        return {}
+        return None
     try:
         df = pd.read_csv(path)
-        return prediction_metrics(df) if {"y_true", "y_prob"} <= set(df.columns) else {}
+        return df if {"y_true", "y_prob"} <= set(df.columns) else None
     except Exception as e:  # a broken file must not stop the whole report
         print(f"bbtx.report: could not read {path}: {e}", file=sys.stderr)
+        return None
+
+
+def _read_predictions(path: Path | None, temperature: float | None = None) -> dict:
+    df = _read_df(path)
+    if df is None:
         return {}
+    try:
+        return prediction_metrics(df if temperature is None else scale_predictions(df, temperature))
+    except Exception as e:
+        print(f"bbtx.report: could not read {path}: {e}", file=sys.stderr)
+        return {}
+
+
+# Trainings tuned by these metrics get a temperature fitted (see calibrate) and a switch in the
+# report to show their probabilities with and without it
+TEMPERATURE_FOR = ("accuracy",)
+
+
+def _logit(p) -> np.ndarray:
+    p = np.clip(np.asarray(p, dtype=float), 1e-7, 1 - 1e-7)
+    return np.log(p / (1 - p))
+
+
+def fit_temperature(y_true, y_prob) -> float:
+    """The T that minimises the log loss of sigmoid(logit(p) / T): T > 1 softens
+    overconfident probabilities. The order of the subjects, and so the AUC, stays the same,
+    and so does the side of 0.5 each one is on. Searched in [0.05, 20]."""
+    from scipy.optimize import minimize_scalar
+    y, z = np.asarray(y_true, dtype=float), _logit(y_prob)
+
+    def nll(log_t: float) -> float:
+        s = z / math.exp(log_t)
+        return float(np.mean(np.logaddexp(0, s) - y * s))   # binary cross-entropy, stable
+
+    r = minimize_scalar(nll, bounds=(math.log(0.05), math.log(20)), method="bounded")
+    return float(math.exp(r.x))
+
+
+def scale_predictions(df: pd.DataFrame, temperature: float) -> pd.DataFrame:
+    out = df.copy()
+    out["y_prob"] = 1 / (1 + np.exp(-_logit(df["y_prob"]) / temperature))
+    return out
+
+
+def _find_oof(folder: Path, cell_type: str, started_as: str | None) -> Path | None:
+    """``<started_as>_oof_predictions_<cell_type>[_<params>].csv`` of a nested CV."""
+    if not folder.is_dir():
+        return None
+    pattern = re.compile(rf"(^|_)oof_predictions_{re.escape(cell_type)}(_.*)?\.csv$", re.IGNORECASE)
+    found = sorted(f for f in folder.glob("*.csv") if pattern.search(f.name))
+    own = [f for f in found if started_as and f.name.startswith(started_as)]
+    return (own or found or [None])[-1]
+
+
+def calibrate(e: "Entry", started_as: str | None) -> None:
+    """Temperature scaling of one training x cell type: T is fitted on the out-of-fold
+    predictions of its nested CV (every training subject predicted by a model that did not
+    see it), never on the test split or a cohort, then applied to both."""
+    e.oof_file = _find_oof(e.training.dir / "results", e.cell_type, started_as)
+    df = _read_df(e.oof_file)
+    if df is None or df["y_true"].nunique() < 2:
+        return
+    e.temperature = fit_temperature(df["y_true"].to_numpy(), df["y_prob"].to_numpy())
+    e.test_cal = _read_predictions(e.prediction_file, e.temperature)
+    for g in e.gens:
+        computed = _read_predictions(g.prediction_file, e.temperature)
+        if computed:
+            g.metrics_cal = {**g.metrics, **computed}
 
 
 def _gene_shap(folder: Path, cell_type: str) -> pd.DataFrame | None:
@@ -322,11 +398,11 @@ def _generalizations(training: Training, cell_type: str) -> list[Generalization]
             continue
         metrics = {k[len("gen_"):]: v for k, v in logged.items() if k.startswith("gen_")}
         metrics["n"] = logged.get("n_subjects")
-        computed = _read_predictions(_find_predictions(
-            ev.dir / "results", training.model, cell_type, None))
+        path = _find_predictions(ev.dir / "results", training.model, cell_type, None)
+        computed = _read_predictions(path)
         metrics.update({k: v for k, v in computed.items() if v is not None})
         out.append(Generalization(ev, ev.dataset, metrics, bool(ev.info.get("finished")),
-                                  _scale_with(ev)))
+                                  _scale_with(ev), prediction_file=path))
     return out
 
 
@@ -369,6 +445,8 @@ def collect(trainings: list[Training], cell_types: list[str] | None) -> list[Ent
                                                   cell_type, started_as)
             e.test = _read_predictions(e.prediction_file)
             e.gens = _generalizations(training, cell_type)
+            if training.settings.get("eval_metric") in TEMPERATURE_FOR:
+                calibrate(e, started_as)
             shap_dir = training.dir / "shap"
             if shap_dir.is_dir():
                 e.gene_shap = _gene_shap(shap_dir, cell_type)
@@ -964,6 +1042,28 @@ METRIC_COLS = [  # key in Entry.test, header, tooltip
 ]
 
 
+def _tv(e: Entry, raw: str, cal: str) -> str:
+    """raw, or with a temperature both: the training's switch shows one or the other."""
+    if e.temperature is None:
+        return raw
+    return (f'<span class="tsv" data-ts="{esc(e.training.training_id)}"><span class="raw">{raw}</span>'
+            f'<span class="cal">{cal}</span></span>')
+
+
+def _ts_switch(es: list[Entry]) -> str:
+    """The switch of a training between its raw and temperature-scaled probabilities. Every
+    switch of a training toggles all of its places in the report together."""
+    es = [e for e in es if e.temperature is not None]
+    if not es:
+        return ""
+    ts = ", ".join(f"{e.cell_type} {e.temperature:.2f}" for e in es)
+    tip = ("Temperature scaling: p becomes sigmoid(logit(p) / T), T fitted on the nested CV "
+           f"out-of-fold predictions (T {ts}). It changes the probabilities, log loss and "
+           "Brier; the AUC and everything at the 0.5 cut-off stay the same.")
+    return (f'<button type="button" class="ts-switch" data-ts-btn="{esc(es[0].training.training_id)}" '
+            f'aria-pressed="false" data-tip="{esc(tip)}">T-scaled</button>')
+
+
 def metrics_table(entries: list[Entry], names: dict, gen_datasets: list[str]) -> str:
     head = ["Training", "Model", "Preprocessing", "Cell type", "CV AUC"]
     head_tips = ["", "", "variant / params of the run", "",
@@ -1262,25 +1362,35 @@ def prob_chart(dataset: str, models: list[tuple[Entry, Generalization]], names: 
             parts.append(f'<rect class="band" x="0" y="{y0}" width="{left + w_plot + right}" '
                          f'height="{h}" rx="6"/>')
         name = names[training.training_id]
-        parts.append(f'<rect class="gbar" {_c(color)} x="0" y="{y0 + 3}" width="4" height="{h - 6}" rx="2"/>'
-                     f'<text class="ghead" x="12" y="{y0 + 15}" data-tip="{esc(name)}">'
-                     f'{esc(name if len(name) <= 40 else name[:39] + "…")}</text>')
+        scaled = any(e.temperature is not None and g.metrics_cal.get("points") for e, g in rows)
+        short = name if len(name) <= 40 else name[:39] + "…"
+        group = [f'<rect class="gbar" {_c(color)} x="0" y="{y0 + 3}" width="4" height="{h - 6}" rx="2"/>'
+                 f'<text class="ghead" x="12" y="{y0 + 15}" data-tip="{esc(name)}">{esc(short)}'
+                 + ('<tspan class="cal ts-mark"> · T-scaled</tspan>' if scaled else '') + '</text>']
         yy += head
         for e, g in rows:
             cy = yy + row / 2
             ct = e.cell_type[:len(e.cell_type) - len(suffix)] if suffix else e.cell_type
+            cal = {(sub, i): p for i, (sub, _, p) in enumerate(g.metrics_cal.get("points") or [])}
             dots = []
-            for sub, y, prob in g.metrics["points"]:
+            for i, (sub, y, prob) in enumerate(g.metrics["points"]):
                 truth = pos if y == 1 else neg
                 wrong = (prob >= 0.5) != (y == 1)
-                tip = (f"{name} · {e.cell_type}: {sub + ', ' if sub else ''}{truth}, "
-                       f"p({pos}) = {prob:.2f}" + (" (misclassified)" if wrong else ""))
-                dots.append(f'<circle class="pdot {"pos" if y == 1 else "neg"}" cx="{x(prob):.1f}" '
-                            f'cy="{cy:.1f}" r="4" data-tip="{esc(tip)}"/>')
-            parts.append(f'<line class="rowline" x1="{x(0)}" x2="{x(1)}" y1="{cy:.1f}" y2="{cy:.1f}"/>'
+                variants = [("", prob, "")]
+                if e.temperature is not None and (sub, i) in cal:
+                    variants = [(" raw", prob, ""),
+                                (" cal", cal[(sub, i)], f" (unscaled {prob:.2f}, T = {e.temperature:.2f})")]
+                for kind, p, extra in variants:
+                    tip = (f"{name} · {e.cell_type}: {sub + ', ' if sub else ''}{truth}, "
+                           f"p({pos}) = {p:.2f}{extra}" + (" (misclassified)" if wrong else ""))
+                    dots.append(f'<circle class="pdot {"pos" if y == 1 else "neg"}{kind}" '
+                                f'cx="{x(p):.1f}" cy="{cy:.1f}" r="4" data-tip="{esc(tip)}"/>')
+            group.append(f'<line class="rowline" x1="{x(0)}" x2="{x(1)}" y1="{cy:.1f}" y2="{cy:.1f}"/>'
                          f'<text class="tick" x="20" y="{cy + 4:.1f}" data-tip="{esc(e.cell_type)}">'
                          f'{esc(ct if len(ct) <= 18 else ct[:17] + "…")}</text>' + "".join(dots))
             yy += row
+        parts.append(f'<g data-ts="{esc(training.training_id)}">{"".join(group)}</g>' if scaled
+                     else "".join(group))
         yy += gap
     yy -= gap
     svg = Svg(left + w_plot + right, int(yy + 40), f"Predicted probabilities on {dataset}")
@@ -1309,13 +1419,21 @@ def probability_section(entries: list[Entry], names: dict, pos: str, neg: str) -
                           f'{prob_chart(d, models, names, pos, neg)}</div>')
     if not charts:
         return ""
+    by_training = {}
+    for e in ordered:
+        by_training.setdefault(e.training.training_id, []).append(e)
+    switches = [f'<span class="ts-item"><i class="swatch" {_c(es[0].color)}></i>{esc(names[tid])}{sw}</span>'
+                for tid, es in by_training.items() if (sw := _ts_switch(es))]
+    switch_row = ('<p class="small ts-row"><span class="muted">Temperature scaling, fitted on the '
+                  'nested CV out-of-fold predictions; the cut-off and the order of the subjects '
+                  'stay the same:</span> ' + " ".join(switches) + '</p>') if switches else ""
     return ('<h3>Predicted probabilities</h3>'
             f'<p class="muted small">A dot per subject at the probability the model gives {esc(pos)} '
             f'(<i class="d fp"></i> true {esc(pos)}, <i class="d fn"></i> true {esc(neg)}); the '
             'line marks the 0.5 cut-off, so dots on the wrong side of it are misclassified. Many '
             'subjects of one class on the wrong side while the classes are still in the right '
             'order (good AUC) means the cut-off, not the ranking, fails on this cohort. The latest '
-            'evaluation per model and cohort.</p>'
+            'evaluation per model and cohort.</p>' + switch_row +
             f'<div class="charts probs">{"".join(charts)}</div>')
 
 
@@ -1330,7 +1448,8 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
             cls = "neg-text" if delta < -0.05 else "pos-text" if delta > 0.05 else ""
             ref_note = "" if e.cv_is_auc else ' <span class="muted" data-tip="no CV AUC logged: Δ is against the single test split">(test)</span>'
             rows.append(
-                f'<tr><td><i class="swatch" {_c(e.color)}></i>{esc(names[e.training.training_id])}</td>'
+                f'<tr><td><i class="swatch" {_c(e.color)}></i>{esc(names[e.training.training_id])}'
+                f'{_ts_switch([e])}</td>'
                 f'<td>{esc(e.cell_type)}</td><td>{esc(g.cohort)}</td>'
                 f'<td class="num" data-sort="{ref}">{fmt(ref)}{ref_note}</td>'
                 f'<td class="num">{_auc_ci(e.test) if e.test.get("roc_auc") is not None else fmt(e.test_auc)}</td>'
@@ -1339,7 +1458,8 @@ def generalization_section(entries: list[Entry], names: dict, pos: str = "AD",
                 f'<td class="num">{_p(g.metrics.get("auc_p"))}</td>'
                 f'<td class="num">{fmt(_num(g.metrics.get("balanced_accuracy")))}</td>'
                 f'<td class="num">{fmt(_num(g.metrics.get("mcc")))}</td>'
-                f'<td class="num">{fmt(_num(g.metrics.get("log_loss")), 2)}</td>'
+                f'<td class="num" data-sort="{_num(g.metrics.get("log_loss"))}">'
+                f'{_tv(e, fmt(_num(g.metrics.get("log_loss")), 2), fmt(_num(g.metrics_cal.get("log_loss")), 2))}</td>'
                 f'<td class="num">{fmt(g.metrics.get("n"))}</td>'
                 f'<td>{_state_badge(_state(g.evaluation))} '
                 f'<a href="#t-{esc(e.training.training_id)}" class="muted">{esc(g.evaluation.evaluation_id)}</a></td></tr>')
@@ -1624,14 +1744,18 @@ def _generalization_box(e: Entry, g: Generalization, pos: str, neg: str,
     if "log_loss" in m:
         rows += [("bal. acc.", fmt(_num(m.get("balanced_accuracy")), 2)),
                  ("MCC", fmt(_num(m.get("mcc")), 2)),
-                 ("log loss", fmt(_num(m.get("log_loss")), 2)),
-                 ("Brier", fmt(_num(m.get("brier")), 2))]
+                 ("log loss", _tv(e, fmt(_num(m.get("log_loss")), 2),
+                                  fmt(_num(g.metrics_cal.get("log_loss")), 2))),
+                 ("Brier", _tv(e, fmt(_num(m.get("brier")), 2),
+                               fmt(_num(g.metrics_cal.get("brier")), 2)))]
     lines = []
     wrong = m.get("wrong")
     if wrong is not None:
         label = lambda y: pos if y == 1 else neg  # noqa: E731
+        cal = dict((sub, prob) for sub, _, prob in g.metrics_cal.get("wrong") or [])
         lines.append(f'<span class="muted">misclassified ({len(wrong)}):</span> ' + (", ".join(
-            f'{esc(sub)} <span class="muted">({esc(label(y))}, p={prob:.2f})</span>'
+            f'{esc(sub)} <span class="muted">({esc(label(y))}, p='
+            + _tv(e, f"{prob:.2f}", f"{cal[sub]:.2f}" if sub in cal else f"{prob:.2f}") + ')</span>'
             for sub, y, prob in wrong) or "none"))
     if ev.info.get("note"):
         lines.append(f'<span class="muted">note:</span> {esc(ev.info["note"])}')
@@ -1687,9 +1811,14 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
                 if oof_ci else ""), True))
         # an AUC with its interval is too long to share a row with another pair
         test = cv + ([("test AUC (one split)", _auc_ci(e.test), True),
-                 ("log loss", fmt(_num(e.test.get("log_loss")), 2)),
-                 ("Brier", fmt(_num(e.test.get("brier")), 2))]
+                 ("log loss", _tv(e, fmt(_num(e.test.get("log_loss")), 2),
+                                  fmt(_num(e.test_cal.get("log_loss")), 2))),
+                 ("Brier", _tv(e, fmt(_num(e.test.get("brier")), 2),
+                               fmt(_num(e.test_cal.get("brier")), 2)))]
                 if e.test.get("roc_auc") is not None else [])
+        if e.temperature is not None:
+            test.append(("temperature", f'{e.temperature:.2f} <span class="muted">(from '
+                         f'{esc(e.oof_file.name)})</span>', True))
         per_ct.append(f'<div class="ct"><h4>{esc(e.cell_type)}</h4>{cm}{_kv(test, "pairs")}'
                       + (f'<p class="kv-title">hyperparameters</p>{_kv(hp, "pairs")}' if hp else
                          '<p class="small muted">no hyperparameters logged</p>')
@@ -1730,7 +1859,8 @@ def training_card(t: Training, es: list[Entry], name: str, pos: str, neg: str,
     wide = len(per_ct) + len(gens) > 3  # an open SHAP block widens the card in CSS
     return (f'<article class="card{" wide" if wide else ""}" id="t-{esc(t.training_id)}">'
             f'<header><i class="swatch big" {_c(slot)}></i><h3>{esc(name)}</h3>'
-            f'<span class="label">{esc(t.model.upper())}</span>{_state_badge(state)}</header>'
+            f'<span class="label">{esc(t.model.upper())}</span>{_state_badge(state)}'
+            f'{_ts_switch(es)}</header>'
             f'<dl>{dl}</dl>' + boxes
             + shap + f'{figs}</article>')
 
@@ -1815,6 +1945,12 @@ td.best{font-weight:700}td.best:before{content:"● ";color:var(--badge-offer-fg
 .thr{stroke:var(--foreground);stroke-width:1.2;stroke-dasharray:3 3;opacity:.7}
 .band{fill:var(--secondary);opacity:.55}.gbar{fill:var(--c)}.ghead{fill:var(--foreground);font-size:12px;font-weight:600}
 .rowline{stroke:var(--border);stroke-width:1;opacity:.6}
+[data-ts]:not(.on) .cal,[data-ts].on .raw{display:none}
+.ts-switch{display:inline-flex;align-items:center;gap:5px;margin-left:8px;padding:1px 8px 1px 6px;font:inherit;font-size:11px;line-height:16px;color:var(--muted-foreground);background:none;border:1px solid var(--border);border-radius:999px;cursor:pointer;vertical-align:middle;white-space:nowrap}
+.ts-switch:before{content:"";width:7px;height:7px;border-radius:50%;border:1.5px solid currentColor}
+.ts-switch[aria-pressed="true"]{color:var(--foreground);background:var(--secondary)}.ts-switch[aria-pressed="true"]:before{background:currentColor}
+.ts-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px}.ts-item{display:inline-flex;align-items:center;gap:4px}.ts-item .ts-switch{margin-left:4px}
+.ts-mark{fill:var(--muted-foreground);font-weight:400}
 .pdot{fill-opacity:.4;stroke:none}.pdot:hover{fill-opacity:1}.pdot.pos{fill:var(--pos)}.pdot.neg{fill:var(--neg)}
 
 .charts .legend{font-size:12px}
@@ -1887,6 +2023,10 @@ footer{margin-top:56px;font-size:12px;color:var(--muted-foreground)}
 """
 
 JS = """
+document.addEventListener('click',e=>{const b=e.target.closest('[data-ts-btn]');if(!b)return;e.stopPropagation();
+const k=CSS.escape(b.dataset.tsBtn),on=b.getAttribute('aria-pressed')!=='true';
+document.querySelectorAll('[data-ts-btn="'+k+'"]').forEach(x=>x.setAttribute('aria-pressed',on));
+document.querySelectorAll('[data-ts="'+k+'"]').forEach(x=>x.classList.toggle('on',on))});
 // wide tables: a second horizontal scroll bar above them, kept in step with the table's own
 document.querySelectorAll('.top-scroll').forEach(w=>{const bar=document.createElement('div');
 bar.className='scroll-top';const inner=document.createElement('div');bar.appendChild(inner);
