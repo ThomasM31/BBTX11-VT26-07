@@ -445,10 +445,32 @@ def _auc_axis(svg: Svg, x0: float, w: float, y_top: float, y_bottom: float,
             f'text-anchor="middle">{esc(title)}</text>')
 
 
-def _gen_tone(dataset: str, gen_datasets: list[str]) -> str:
-    """CSS class of an external cohort, the same in every chart and card: first slate
-    (g0), second taupe (g1); neutral, so they never look like a training's colour."""
-    return f"g{gen_datasets.index(dataset) % 2}" if dataset in gen_datasets else ""
+def _dataset_of(cohort: str) -> str:
+    """The dataset of a cohort name: "gse157827 · scaled on itself" -> "gse157827"."""
+    return cohort.split(" · ")[0]
+
+
+def _gen_tone(cohort: str, gen_datasets: list[str]) -> str:
+    """CSS class of an external cohort, the same in every chart and card, by its dataset
+    (both scalings of one dataset share it): first the light slate (g0), second taupe
+    (g1); neutral, so they never look like a training's colour."""
+    datasets = list(dict.fromkeys(_dataset_of(c) for c in gen_datasets))
+    ds = _dataset_of(cohort)
+    return f"g{datasets.index(ds) % 2}" if ds in datasets else ""
+
+
+def _gen_mark(cx: float, cy: float, scale_with: str, cls: str, tip: str = "",
+              r: float = 5) -> str:
+    """The mark of an external AUC: + where the cohort was scaled on itself, x where it was
+    scaled with the training data."""
+    if scale_with == "training":
+        d = (f"M{cx - r:.1f} {cy - r:.1f}L{cx + r:.1f} {cy + r:.1f}"
+             f"M{cx - r:.1f} {cy + r:.1f}L{cx + r:.1f} {cy - r:.1f}")
+    else:
+        r *= 1.2  # a + looks smaller than an x of the same reach
+        d = f"M{cx - r:.1f} {cy:.1f}H{cx + r:.1f}M{cx:.1f} {cy - r:.1f}V{cy + r:.1f}"
+    tip = f' data-tip="{esc(tip)}"' if tip else ""
+    return f'<path class="gen {cls}" d="{d}"{tip}/>'
 
 
 def score_chart(entries: list[Entry], names: dict, gen_datasets: list[str]) -> str:
@@ -498,8 +520,8 @@ def score_chart(entries: list[Entry], names: dict, gen_datasets: list[str]) -> s
         for gen in e.gens:
             auc = _num(gen.metrics.get("roc_auc"))
             if not math.isnan(auc):
-                g.append(f'<rect class="gen {_gen_tone(gen.cohort, gen_datasets)}" x="{x(auc) - 5:.1f}" y="{y - 5}" width="10" height="10" '
-                         f'rx="2" data-tip="{esc(name)} · {esc(gen.cohort)} AUC {fmt(auc)}"/>')
+                g.append(_gen_mark(x(auc), y, gen.scale_with, _gen_tone(gen.cohort, gen_datasets),
+                                   f"{name} · {gen.cohort} AUC {fmt(auc)}"))
         g.append("</g>")
         svg.add("".join(g))
     return str(svg)
@@ -512,10 +534,11 @@ def score_legend(gen_datasets: list[str]) -> str:
         '<circle class="cvmean" cx="17" cy="7" r="5" style="--c:var(--muted-foreground)"/></svg> CV mean ± sd',
         f'<svg width="16" height="16"><path class="test" d="{_diamond(8, 8, 7)}" style="--c:var(--muted-foreground)"/></svg> held-out test',
     ]
-    for ds in gen_datasets:  # hollow square outlined in the cohort's colour
-        items.append(f'<svg width="14" height="14"><rect class="gen {_gen_tone(ds, gen_datasets)}" '
-                     f'x="2" y="2" width="10" height="10" rx="2" style="--c:var(--muted-foreground)"/>'
-                     f'</svg> external cohort {esc(ds)}')
+    # colour: the dataset; mark: its scaling (+ on itself, x with the training data)
+    for ds in dict.fromkeys(_dataset_of(c) for c in gen_datasets):
+        items.append(f'<i class="swatch gen-swatch {_gen_tone(ds, gen_datasets)}"></i> external cohort {esc(ds)}')
+    for scale_with, label in SCALINGS.items():
+        items.append(f'<svg width="14" height="14">{_gen_mark(7, 7, scale_with, "", r=4.5)}</svg> {esc(label)}')
     return '<div class="legend">' + "".join(f"<span>{i}</span>" for i in items) + "</div>"
 
 
@@ -1798,7 +1821,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .fold{fill:var(--c);fill-opacity:.35;stroke:var(--c);stroke-width:1}
 .cvmean{fill:var(--card);stroke:var(--c);stroke-width:2.5}
 .test{fill:var(--c);stroke:var(--card);stroke-width:2}
-.gen{fill:var(--card);stroke:var(--c);stroke-width:2.5}.gen.g0{stroke:var(--gen0)}.gen.g1{stroke:var(--gen1)}
+.gen{fill:none;stroke:var(--c);stroke-width:2.5;stroke-linecap:round}path.gen{stroke:var(--muted-foreground)}path.gen.g0{stroke:var(--gen0)}path.gen.g1{stroke:var(--gen1)}.gen-swatch.g0{background:var(--gen0)}.gen-swatch.g1{background:var(--gen1)}
 .roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .roc-key{stroke:var(--muted-foreground);stroke-width:2;stroke-linecap:round}
 .hit{fill:none;stroke:transparent;stroke-width:12}
