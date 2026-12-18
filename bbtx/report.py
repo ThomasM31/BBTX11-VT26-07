@@ -1962,7 +1962,7 @@ svg.chart{max-width:100%;height:auto;overflow:visible;font-size:12px}
 .fold{fill:var(--c);fill-opacity:.35;stroke:var(--c);stroke-width:1}
 .cvmean{fill:var(--card);stroke:var(--c);stroke-width:2.5}
 .test{fill:var(--c);stroke:var(--card);stroke-width:2}
-.gen{fill:none;stroke:var(--c);stroke-width:2.5;stroke-linecap:round}path.gen{stroke:var(--muted-foreground)}path.gen.g0{stroke:var(--gen0)}path.gen.g1{stroke:var(--gen1)}.gen-swatch.g0{background:var(--gen0)}.gen-swatch.g1{background:var(--gen1)}
+.gen{fill:none;stroke:var(--c);stroke-width:2.5;stroke-linecap:round}path.gen{stroke:var(--muted-foreground);opacity:.7}path.gen.g0{stroke:var(--gen0)}path.gen.g1{stroke:var(--gen1)}.gen-swatch.g0{background:var(--gen0)}.gen-swatch.g1{background:var(--gen1)}
 .roc{fill:none;stroke:var(--c);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .roc-key{stroke:var(--muted-foreground);stroke-width:2;stroke-linecap:round}
 .hit{fill:none;stroke:transparent;stroke-width:12}
